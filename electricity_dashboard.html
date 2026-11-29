@@ -124,6 +124,9 @@ tr:hover td{background:rgba(255,255,255,.015)}
 .cc-n{font-family:var(--mono);font-size:22px;font-weight:600}
 /* NOTE */
 .note{font-size:10px;color:var(--text3);margin-top:8px;line-height:1.6}
+/* CSV DOWNLOAD */
+.btn-csv{padding:4px 11px;border:1px solid rgba(0,200,240,.45);border-radius:5px;background:rgba(0,200,240,.1);color:var(--accent);font-family:var(--font);font-size:11px;font-weight:500;cursor:pointer;transition:all .15s;display:inline-flex;align-items:center;gap:5px;white-space:nowrap}
+.btn-csv:hover{background:var(--accent);color:#000;border-color:var(--accent)}
 @media(max-width:960px){.g4{grid-template-columns:1fr 1fr}.g3{grid-template-columns:1fr}.g21,.g12{grid-template-columns:1fr}}
 </style>
 </head>
@@ -137,6 +140,7 @@ tr:hover td{background:rgba(255,255,255,.015)}
     </div>
   </div>
   <div class="header-right">
+    <button class="btn-csv" onclick="downloadCSV()" title="全時系列データをCSVでダウンロード（Excel対応 UTF-8 BOM付き）">⬇ CSVダウンロード</button>
     <span class="tag" id="tag-period">loading...</span>
     <span class="tag">出所: EGC</span>
     <span class="dot-live"><span class="dot"></span>最新</span>
@@ -1361,6 +1365,117 @@ function showPage(name,btn){
     renderAllCharts();
     if(name==='switching')renderSwitching();
   },50);
+}
+
+// ═══════ CSV DOWNLOAD ═══════
+function buildCSVText(){
+  const rows=new Map();
+  const get=lbl=>{
+    if(!rows.has(lbl))rows.set(lbl,{label:lbl});
+    return rows.get(lbl);
+  };
+  (PRICE_TS||[]).forEach(d=>{
+    const r=get(d.label);
+    r['みなし単価_円kWh']=d.minashi;
+    r['新電力単価_円kWh']=d.shin;
+    r['単価差_円kWh']=d.diff;
+  });
+  (SHARE_TS||[]).forEach(d=>{
+    const r=get(d.label);
+    r['みなしシェア_%']=d.minashi_pct;
+    r['新電力シェア_%']=d.shin_pct;
+    r['みなし販売量_TWh']=d.minashi_mwh;
+    r['新電力販売量_TWh']=d.shin_mwh;
+  });
+  const volCols=[
+    ['m_tokko','みなし_特高_TWh'],['m_ko','みなし_高圧_TWh'],
+    ['m_tei_d','みなし_電灯_TWh'],['m_tei_e','みなし_電力_TWh'],
+    ['s_tokko','新電力_特高_TWh'],['s_ko','新電力_高圧_TWh'],
+    ['s_tei_d','新電力_電灯_TWh'],['s_tei_e','新電力_電力_TWh'],
+  ];
+  (VOL_TS||[]).forEach(d=>{
+    const r=get(d.label);
+    volCols.forEach(([k,col])=>{r[col]=d[k];});
+  });
+  const priceCols=[
+    ['m_tokko','みなし_特高_単価'],['m_ko','みなし_高圧_単価'],
+    ['m_tei_d','みなし_電灯_単価'],['m_tei_e','みなし_電力_単価'],
+    ['s_tokko','新電力_特高_単価'],['s_ko','新電力_高圧_単価'],
+    ['s_tei_d','新電力_電灯_単価'],['s_tei_e','新電力_電力_単価'],
+  ];
+  (VOL_PRICE_TS||[]).forEach(d=>{
+    const r=get(d.label);
+    priceCols.forEach(([k,col])=>{r[col]=d[k];});
+  });
+  (REGIONAL_TS||[]).forEach(d=>{
+    const r=get(d.label);
+    (d.areas||[]).forEach(a=>{
+      const area=a.area||'';
+      r[area+'_単価_円kWh']=a.total;
+      r[area+'_みなしMWh_TWh']=a.minashi_mwh;
+      r[area+'_新電力MWh_TWh']=a.shin_mwh;
+    });
+  });
+  (REGULATED_TS||[]).forEach(d=>{
+    const r=get(d.label);
+    r['自由料金比率_電灯_%']=d.free_d;
+    r['自由料金比率_電力_%']=d.free_e;
+  });
+  (CONTRACTS_TS||[]).forEach(d=>{
+    const r=get(d.label);
+    r['みなし_新規契約数']=d.minashi_new;
+    r['みなし_解約数']=d.minashi_cancel;
+    r['新電力_新規契約数']=d.shin_new;
+    r['新電力_解約数']=d.shin_cancel;
+    r['みなし_純増数']=d.net_minashi;
+    r['新電力_純増数']=d.net_shin;
+  });
+  (SWITCHING_TS||[]).forEach(d=>{
+    const r=get(d.label);
+    r['みなし→新電力_件数']=d.minashi_to_shin;
+    r['新電力→みなし_件数']=d.shin_to_minashi;
+    r['新電力→新電力_件数']=d.shin_to_shin;
+    r['スイッチング純流出入_件数']=d.net;
+  });
+  if(rows.size===0)return '';
+  const sortKey=lbl=>{
+    const [yr,mo]=lbl.split('/');
+    return parseInt(yr,10)*100+parseInt(mo,10);
+  };
+  const sortedLabels=[...rows.keys()].sort((a,b)=>sortKey(a)-sortKey(b));
+  const fieldnames=['label'];
+  const seen=new Set(['label']);
+  sortedLabels.forEach(lbl=>{
+    Object.keys(rows.get(lbl)).forEach(k=>{
+      if(!seen.has(k)){fieldnames.push(k);seen.add(k);}
+    });
+  });
+  const esc=v=>{
+    if(v===null||v===undefined)return '';
+    const s=String(v);
+    return /[",\r\n]/.test(s)?'"'+s.replace(/"/g,'""')+'"':s;
+  };
+  const lines=[fieldnames.map(esc).join(',')];
+  sortedLabels.forEach(lbl=>{
+    const r=rows.get(lbl);
+    lines.push(fieldnames.map(k=>esc(r[k])).join(','));
+  });
+  return '\uFEFF'+lines.join('\r\n')+'\r\n';
+}
+
+function downloadCSV(){
+  const csvText=buildCSVText();
+  if(!csvText){alert('出力できるデータがありません');return;}
+  const blob=new Blob([csvText],{type:'text/csv;charset=utf-8;'});
+  const url=URL.createObjectURL(blob);
+  const a=document.createElement('a');
+  const suffix=(LATEST&&LATEST.period)?'_'+LATEST.period:'';
+  a.href=url;
+  a.download='electricity_data'+suffix+'.csv';
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  setTimeout(()=>URL.revokeObjectURL(url),1000);
 }
 
 // ═══════ INIT ═══════
