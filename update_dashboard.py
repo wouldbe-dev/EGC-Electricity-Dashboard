@@ -717,7 +717,10 @@ def export_csv(data: dict, out_path: Path = None) -> Path:
 
     return out_path
 
-
+# ─────────────────────────────────────────
+# HTML 生成
+# ─────────────────────────────────────────
+def generate_html(data: dict):
     price_ts_json    = json.dumps(data['price_ts'],     ensure_ascii=False)
     share_ts_json    = json.dumps(data['share_ts'],     ensure_ascii=False)
     vol_ts_json      = json.dumps(data.get('vol_ts',         []), ensure_ascii=False)
@@ -2540,6 +2543,12 @@ def main():
 
             print("\n✅ 完了！ electricity_dashboard.html をブラウザで開いてください。")
             print("    （CSVも必要な場合: python update_dashboard.py --export-csv）")
+        except Exception:
+            import traceback
+            status = 'EXCEPTION'
+            print("\n✗ 予期しないエラーが発生しました:")
+            traceback.print_exc(file=sys.stdout)
+            raise
         finally:
             if enable_log:
                 sys.stdout = orig_stdout
