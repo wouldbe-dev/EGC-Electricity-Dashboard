@@ -1,0 +1,20 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# 一時ファイル・旧バックアップ・テスト用ファイル
+data.json_
+update_dashboard_old.py
+chart_test.html
+test_dashboard.html
+test_v3.html
+images/
+pdfs/

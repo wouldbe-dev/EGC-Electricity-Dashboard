@@ -1,0 +1,95 @@
+name: Update EGC Electricity Dashboard
+
+on:
+  schedule:
+    # 毎週月曜 09:00 JST (UTC 00:00) に定期チェック・更新
+    - cron: '0 0 * * 1'
+  # GitHub Actions 画面からいつでも手動実行可能
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: update-egc-dashboard
+  cancel-in-progress: false
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: 'pip'
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Run dashboard update
+        id: run_update
+        run: |
+          set +e
+          python update_dashboard.py --auto --fail-on-error
+          exit_code=$?
+          echo "exit_code=${exit_code}" >> "$GITHUB_OUTPUT"
+          exit 0
+
+      - name: Commit and push updates and logs
+        if: always()
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git add -- data_storage data.json electricity_dashboard.html electricity_data.csv logs
+          if git diff --cached --quiet; then
+            echo "No changes to commit."
+            exit 0
+          fi
+
+          if git diff --cached --quiet -- data_storage data.json electricity_dashboard.html electricity_data.csv; then
+            if [ "${{ steps.run_update.outputs.exit_code }}" != "0" ]; then
+              msg="chore: log failed weekly EGC check"
+            else
+              msg="chore: log weekly EGC check (no new data)"
+            fi
+          else
+            latest=$(python -c "import json; print(json.load(open('data.json', encoding='utf-8')).get('meta', {}).get('last_updated', 'unknown'))")
+            msg="data: update EGC dashboard (${latest})"
+          fi
+
+          git commit -m "$msg"
+          git push
+
+      - name: Write job summary
+        if: always()
+        run: |
+          {
+            echo "## EGC 電力取引ダッシュボード 自動更新結果"
+            echo ""
+            if [ -f logs/update_history.log ]; then
+              echo "### 直近の実行履歴 (logs/update_history.log)"
+              echo '```'
+              tail -n 5 logs/update_history.log
+              echo '```'
+            fi
+            if [ -f logs/last_run.log ]; then
+              echo "<details><summary>最新実行ログ全文 (logs/last_run.log)</summary>"
+              echo ""
+              echo '```'
+              cat logs/last_run.log
+              echo '```'
+              echo "</details>"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Fail workflow if update encountered an error
+        if: steps.run_update.outputs.exit_code != '0'
+        run: |
+          echo "::error::update_dashboard.py failed (exit code ${{ steps.run_update.outputs.exit_code }}). Check logs/last_run.log (possible EGC site WAF block or parse error)."
+          exit 1
