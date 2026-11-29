@@ -737,6 +737,12 @@
       "minashi": 22.303,
       "shin": 25.855,
       "diff": 3.552
+    },
+    {
+      "label": "26/7",
+      "minashi": 22.598,
+      "shin": 25.676,
+      "diff": 3.078
     }
   ],
   "share_ts": [
@@ -1600,6 +1606,13 @@
       "shin_pct": 22.9,
       "minashi_mwh": 45.602,
       "shin_mwh": 13.528
+    },
+    {
+      "label": "26/7",
+      "minashi_pct": 76.0,
+      "shin_pct": 24.0,
+      "minashi_mwh": 51.724,
+      "shin_mwh": 16.318
     }
   ],
   "vol_ts": [
@@ -2955,6 +2968,17 @@
       "s_ko": 6.2,
       "s_tei_d": 4.608,
       "s_tei_e": 0.441
+    },
+    {
+      "label": "26/7",
+      "m_tokko": 18.051,
+      "m_ko": 18.466,
+      "m_tei_d": 13.222,
+      "m_tei_e": 1.985,
+      "s_tokko": 2.562,
+      "s_ko": 7.507,
+      "s_tei_d": 5.676,
+      "s_tei_e": 0.573
     }
   ],
   "vol_price_ts": [
@@ -4310,6 +4334,17 @@
       "s_ko": 23.371,
       "s_tei_d": 31.002,
       "s_tei_e": 37.923
+    },
+    {
+      "label": "26/7",
+      "m_tokko": 18.161,
+      "m_ko": 22.517,
+      "m_tei_d": 27.479,
+      "m_tei_e": 31.186,
+      "s_tokko": 20.292,
+      "s_ko": 23.341,
+      "s_tei_d": 30.316,
+      "s_tei_e": 34.39
     }
   ],
   "regional_ts": [
@@ -12307,6 +12342,71 @@
           "shin_mwh": 0.088
         }
       ]
+    },
+    {
+      "label": "26/7",
+      "areas": [
+        {
+          "area": "北海道",
+          "total": 27.075,
+          "minashi_mwh": 1.605,
+          "shin_mwh": 0.471
+        },
+        {
+          "area": "東北",
+          "total": 24.003,
+          "minashi_mwh": 4.658,
+          "shin_mwh": 1.261
+        },
+        {
+          "area": "東京",
+          "total": 25.984,
+          "minashi_mwh": 14.256,
+          "shin_mwh": 7.603
+        },
+        {
+          "area": "中部",
+          "total": 22.416,
+          "minashi_mwh": 8.812,
+          "shin_mwh": 1.799
+        },
+        {
+          "area": "北陸",
+          "total": 22.148,
+          "minashi_mwh": 1.949,
+          "shin_mwh": 0.243
+        },
+        {
+          "area": "関西",
+          "total": 21.05,
+          "minashi_mwh": 8.741,
+          "shin_mwh": 2.275
+        },
+        {
+          "area": "中国",
+          "total": 21.201,
+          "minashi_mwh": 3.865,
+          "shin_mwh": 0.623
+        },
+        {
+          "area": "四国",
+          "total": 21.866,
+          "minashi_mwh": 1.862,
+          "shin_mwh": 0.272
+        },
+        {
+          "area": "九州",
+          "total": 20.422,
+          "minashi_mwh": 5.375,
+          "shin_mwh": 1.655
+        },
+        {
+          "area": "沖縄",
+          "total": 24.943,
+          "minashi_mwh": 0.6,
+          "shin_mwh": 0.115
+        }
+      ]
     }
   ],
   "regulated_ts": [
@@ -12924,6 +13024,11 @@
       "label": "26/6",
       "free_d": 0.59,
       "free_e": 0.378
+    },
+    {
+      "label": "26/7",
+      "free_d": 0.578,
+      "free_e": 0.359
     }
   ],
   "contracts_ts": [
@@ -14033,6 +14138,15 @@
       "shin_cancel": 260233,
       "net_minashi": 61588,
       "net_shin": 26656
+    },
+    {
+      "label": "26/7",
+      "minashi_new": 641327,
+      "minashi_cancel": 569506,
+      "shin_new": 294281,
+      "shin_cancel": 270632,
+      "net_minashi": 71821,
+      "net_shin": 23649
     }
   ],
   "switching_ts": [
@@ -14896,107 +15010,114 @@
       "shin_to_minashi": 42693,
       "shin_to_shin": 101749,
       "net": 83352
+    },
+    {
+      "label": "26/7",
+      "minashi_to_shin": 128537,
+      "shin_to_minashi": 40502,
+      "shin_to_shin": 99593,
+      "net": 88035
     }
   ],
   "latest": {
-    "period": "2606",
-    "label": "26/6",
-    "label_full": "2026年6月",
-    "minashi": 22.303,
-    "shin": 25.855,
-    "diff": 3.552,
-    "minashi_mwh": 45.602,
-    "shin_mwh": 13.528,
-    "minashi_pct": 77.1,
-    "shin_pct": 22.9,
+    "period": "2607",
+    "label": "26/7",
+    "label_full": "2026年7月",
+    "minashi": 22.598,
+    "shin": 25.676,
+    "diff": 3.078,
+    "minashi_mwh": 51.724,
+    "shin_mwh": 16.318,
+    "minashi_pct": 76.0,
+    "shin_pct": 24.0,
     "vol_breakdown": {
       "minashi": {
-        "tokko": 16.667,
-        "ko": 16.253,
-        "tei_d": 11.019,
-        "tei_e": 1.662
+        "tokko": 18.051,
+        "ko": 18.466,
+        "tei_d": 13.222,
+        "tei_e": 1.985
       },
       "shin": {
-        "tokko": 2.279,
-        "ko": 6.2,
-        "tei_d": 4.608,
-        "tei_e": 0.441
+        "tokko": 2.562,
+        "ko": 7.507,
+        "tei_d": 5.676,
+        "tei_e": 0.573
       }
     },
     "price_breakdown": {
       "minashi": {
-        "tokko": 17.576,
-        "ko": 22.453,
-        "tei_d": 27.564,
-        "tei_e": 33.351
+        "tokko": 18.161,
+        "ko": 22.517,
+        "tei_d": 27.479,
+        "tei_e": 31.186
       },
       "shin": {
-        "tokko": 19.866,
-        "ko": 23.371,
-        "tei_d": 31.002,
-        "tei_e": 37.923
+        "tokko": 20.292,
+        "ko": 23.341,
+        "tei_d": 30.316,
+        "tei_e": 34.39
       }
     },
     "regional": [
       {
         "area": "北海道",
-        "total": 27.335,
-        "minashi_mwh": 1.454,
-        "shin_mwh": 0.412
+        "total": 27.075,
+        "minashi_mwh": 1.605,
+        "shin_mwh": 0.471
       },
       {
         "area": "東北",
-        "total": 23.487,
-        "minashi_mwh": 4.162,
-        "shin_mwh": 1.064
-      },
-      {
-        "area": "東京",
-        "total": 25.754,
-        "minashi_mwh": 12.711,
-        "shin_mwh": 6.6
-      },
-      {
-        "area": "中部",
-        "total": 22.218,
-        "minashi_mwh": 7.775,
-        "shin_mwh": 1.379
-      },
-      {
-        "area": "北陸",
-        "total": 22.38,
-        "minashi_mwh": 1.698,
-        "shin_mwh": 0.199
-      },
-      {
-        "area": "関西",
-        "total": 20.763,
-        "minashi_mwh": 7.716,
-        "shin_mwh": 1.828
-      },
-      {
-        "area": "中国",
-        "total": 20.517,
-        "minashi_mwh": 3.436,
-        "shin_mwh": 0.491
-      },
-      {
-        "area": "四国",
-        "total": 21.271,
-        "minashi_mwh": 1.531,
-        "shin_mwh": 0.205
-      },
-      {
-        "area": "九州",
-        "total": 20.375,
-        "minashi_mwh": 4.62,
+        "total": 24.003,
+        "minashi_mwh": 4.658,
         "shin_mwh": 1.261
       },
       {
+        "area": "東京",
+        "total": 25.984,
+        "minashi_mwh": 14.256,
+        "shin_mwh": 7.603
+      },
+      {
+        "area": "中部",
+        "total": 22.416,
+        "minashi_mwh": 8.812,
+        "shin_mwh": 1.799
+      },
+      {
+        "area": "北陸",
+        "total": 22.148,
+        "minashi_mwh": 1.949,
+        "shin_mwh": 0.243
+      },
+      {
+        "area": "関西",
+        "total": 21.05,
+        "minashi_mwh": 8.741,
+        "shin_mwh": 2.275
+      },
+      {
+        "area": "中国",
+        "total": 21.201,
+        "minashi_mwh": 3.865,
+        "shin_mwh": 0.623
+      },
+      {
+        "area": "四国",
+        "total": 21.866,
+        "minashi_mwh": 1.862,
+        "shin_mwh": 0.272
+      },
+      {
+        "area": "九州",
+        "total": 20.422,
+        "minashi_mwh": 5.375,
+        "shin_mwh": 1.655
+      },
+      {
         "area": "沖縄",
-        "total": 24.481,
-        "minashi_mwh": 0.499,
-        "shin_mwh": 0.088
+        "total": 24.943,
+        "minashi_mwh": 0.6,
+        "shin_mwh": 0.115
       }
     ],
     "regulated": {
@@ -15014,46 +15135,49 @@
         "全国"
       ],
       "free_ratio_d": [
-        0.541,
-        0.56,
-        0.523,
-        0.648,
-        0.761,
-        0.549,
-        0.765,
+        0.539,
+        0.555,
+        0.486,
+        0.65,
+        0.756,
+        0.547,
+        0.766,
         0.675,
-        0.627,
-        0.394,
-        0.59
+        0.62,
+        0.383,
+        0.578
       ],
       "free_ratio_e": [
-        0.377,
-        0.349,
-        0.357,
-        0.676,
-        0.534,
-        0.175,
-        0.509,
-        0.513,
-        0.231,
+        0.354,
+        0.35,
+        0.327,
+        0.672,
+        0.548,
+        0.156,
+        0.484,
+        0.492,
+        0.205,
         null,
-        0.378
+        0.359
       ]
     },
     "contracts": {
-      "minashi_new": 622975,
-      "minashi_cancel": 561387,
-      "shin_new": 286889,
-      "shin_cancel": 260233
+      "minashi_new": 641327,
+      "minashi_cancel": 569506,
+      "shin_new": 294281,
+      "shin_cancel": 270632
     },
     "switching": {
-      "minashi_to_shin": 126045,
-      "shin_to_minashi": 42693,
-      "shin_to_shin": 101749
+      "minashi_to_shin": 128537,
+      "shin_to_minashi": 40502,
+      "shin_to_shin": 99593
     }
   },
   "meta": {
-    "last_updated": "2022年12月",
-    "source": "EGC 電力・ガス取引監視等委員会"
+    "last_updated": "2026年7月",
+    "source": "EGC 電力・ガス取引監視等委員会",
+    "processed_revised_files": [
+      "20230324001b_r.xlsx"
+    ]
   }
 }

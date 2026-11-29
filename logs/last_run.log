@@ -1,0 +1,27 @@
+=== Run at 2026-11-29 14:46:21 JST | status=NO_CHANGE ===
+  モード: 自動ダウンロード＋更新
+
+1. EGCサイトからExcelリンクを収集中...
+  results.html: 52件 発見
+  results_log.html: 72件 発見
+  ⚠ results_log2.html 取得失敗: HTTPError: HTTP Error 403: Forbidden
+  ⚠ results_log3.html 取得失敗: HTTPError: HTTP Error 403: Forbidden
+  合計 124 件のExcelを確認
+
+2. 未保存ファイルをダウンロード中...
+  ✓ 20261029001b.xlsx  (31 KB)
+  ダウンロード: 1件 / 既存スキップ: 123件 / 失敗: 0件
+
+3. 未処理ファイルを data.json に反映中...
+  20230324001b_r.xlsx [修正版・上書き]
+    2022年12月  みなし:26.71  新電力:32.27  新電力シェア:18.7%
+  ✓ 追加: 22/12
+  ✓ data.json 更新完了 (price_ts: 123件, vol_ts: 123件)
+  20261029001b.xlsx
+    2026年7月  みなし:22.60  新電力:25.68  新電力シェア:24.0%
+  ✓ 追加: 26/7
+  ✓ data.json 更新完了 (price_ts: 124件, vol_ts: 124件)
+
+  更新: 2件 / スキップ: 122件 / エラー: 0件
+
+4. HTML 再生成中...
