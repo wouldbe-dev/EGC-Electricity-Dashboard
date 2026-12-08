@@ -6,9 +6,21 @@ on:
     - cron: '0 0 * * 1'
   # GitHub Actions 画面からいつでも手動実行可能
   workflow_dispatch:
+  # ダッシュボード関連ファイルへの通常 push 時にも GitHub Pages を自動再デプロイ
+  push:
+    branches: [main]
+    paths:
+      - 'electricity_dashboard.html'
+      - 'electricity_data.csv'
+      - 'index.html'
+      - 'robots.txt'
+      - '.nojekyll'
+      - '.github/workflows/update-dashboard.yml'
 
 permissions:
   contents: write
+  pages: write
+  id-token: write
 
 concurrency:
   group: update-egc-dashboard
@@ -16,6 +28,7 @@ concurrency:
 
 jobs:
   update:
+    if: github.event_name != 'push'
     runs-on: ubuntu-latest
 
     steps:
@@ -26,10 +39,6 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-          cache: 'pip'
-
-      - name: Install dependencies
-        run: pip install -r requirements.txt
 
       - name: Run dashboard update
         id: run_update
@@ -91,5 +100,36 @@ jobs:
       - name: Fail workflow if update encountered an error
         if: steps.run_update.outputs.exit_code != '0'
         run: |
-          echo "::error::update_dashboard.py failed (exit code ${{ steps.run_update.outputs.exit_code }}). Check logs/last_run.log (possible EGC site WAF block or parse error)."
+          echo "::error::update_dashboard.py failed (exit code ${{ steps.run_update.outputs.exit_code }}). Check logs/last_run.log (possible EGC site WAF block or format change)."
           exit 1
+
+  deploy_pages:
+    needs: update
+    if: always() && (needs.update.result == 'success' || needs.update.result == 'skipped')
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+
+    steps:
+      - name: Checkout latest main
+        uses: actions/checkout@v4
+        with:
+          ref: main
+
+      - name: Stage static site files
+        run: |
+          mkdir -p _site
+          cp index.html electricity_dashboard.html electricity_data.csv robots.txt .nojekyll _site/
+
+      - name: Configure Pages
+        uses: actions/configure-pages@v5
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: '_site'
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

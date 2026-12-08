@@ -3,8 +3,11 @@
 EGC 電力取引ダッシュボード 月次更新スクリプト
 =============================================
 使い方:
-  # EGCサイトから自動ダウンロード＋更新（推奨）
+  # EGCサイトから自動ダウンロード＋更新（推奨・外部ライブラリ不要）
   python update_dashboard.py --auto
+
+  # data_storage の全Excelから data.json / HTML / CSV を完全再構築
+  python update_dashboard.py --rebuild
 
   # 手動でファイルを指定
   python update_dashboard.py 20260220001b.xlsx
@@ -12,17 +15,18 @@ EGC 電力取引ダッシュボード 月次更新スクリプト
 --auto モード:
   1. results.html と results_log.html からExcelリンクを収集
   2. data_storage/ に未保存ファイルのみダウンロード（既存はスキップ）
-  3. 未処理ファイルを日付古い順に data.json へ反映
-     ・_r（修正版）は同じ月のデータを上書き
-  4. electricity_dashboard.html を再生成
+  3. 未処理ファイル・より新しい公表日の差し替えファイル（_r / 非_r 問わず）を data.json へ反映
+  4. electricity_dashboard.html と electricity_data.csv を再生成
+  5. logs/update_history.log と logs/last_run.log に実行記録を保存
 
 ファイル命名規則（対応済み）:
   20260220001b.xlsx     通常版
   20230324001b_r.xlsx   修正版（_r）→ 同月データを上書き
+  20251119001b.xlsx     _r なしの差し替え訂正版 → 同月でより新しい公表日なら自動上書き
   202201017001b.xlsx    日付9桁の異例パターンも対応
 
-対応フォーマット: 令和7年度以降の新フォーマット
-  シート: 販売電力量 / 販売額 / 契約口数 / 契約変更 / 規制料金
+対象シート:
+  販売電力量 / 販売額 / 契約口数 / 契約変更 / 規制料金（＋2026年1月度〜 域外みなし小売）
 """
 
 import sys
@@ -31,11 +35,13 @@ import json
 import os
 import re
 import csv
+import math
 import time
+import zipfile
 import urllib.request
 import urllib.error
+import xml.etree.ElementTree as ET
 from datetime import datetime, timezone, timedelta
-import pandas as pd
 from pathlib import Path
 
 # ─────────────────────────────────────────
@@ -65,7 +71,7 @@ EXCEL_RE      = re.compile(r'/info/public/excel/+([A-Za-z0-9_]+\.xlsx)', re.IGNO
 # ファイル名解析: [8-9桁日付+連番][バージョン文字][オプション_r]
 FNAME_RE      = re.compile(r'^(\d+?)([a-z])((?:_r)?)\.xlsx$', re.IGNORECASE)
 
-# 元号ベース年・旧フォーマットシート名パターン「販売電力量(H30.2)」
+# 元号ベース年・シート名パターン「販売電力量(H30.2)」
 ERA_BASE      = {'M': 1868, 'T': 1912, 'S': 1926, 'H': 1989, 'R': 2019}
 ERA_SHEET_RE  = re.compile(r'([MTSHR])(\d+)\.(\d+)', re.IGNORECASE)
 
@@ -74,52 +80,174 @@ ERA_SHEET_RE  = re.compile(r'([MTSHR])(\d+)\.(\d+)', re.IGNORECASE)
 # ─────────────────────────────────────────
 def unit_price(sen_1000: float, mwh: float) -> float:
     """千円÷MWh → 円/kWh"""
-    if mwh == 0:
+    if not mwh:
         return 0.0
     return round(sen_1000 / mwh, 3)
 
 def safe_float(val, default=None):
+    if val is None or val == '' or val == '-':
+        return default
     try:
         v = float(val)
-        return v if pd.notna(v) else default
-    except:
+        return default if (math.isnan(v) or math.isinf(v)) else v
+    except Exception:
         return default
+
+def label_to_int(lbl: str) -> int:
+    yy, mm = lbl.split('/') if '/' in lbl else (lbl[:2], lbl[2:])
+    yr = 2000 + int(yy) if int(yy) <= 30 else 1900 + int(yy)
+    return yr * 100 + int(mm)
+
+def label_to_ym(lbl: str) -> str:
+    """'26/7' -> '2026-07'"""
+    yy, mm = lbl.split('/')
+    yr = 2000 + int(yy) if int(yy) <= 30 else 1900 + int(yy)
+    return f"{yr:04d}-{int(mm):02d}"
+
+# ─────────────────────────────────────────
+# 標準ライブラリベースの軽量 .xlsx リーダー
+# ─────────────────────────────────────────
+_XLSX_NS = {'m': 'http://schemas.openxmlformats.org/spreadsheetml/2006/main'}
+_CELL_COL_RE = re.compile(r'^([A-Z]+)')
+
+class _SheetGrid:
+    """シート1枚分の疎行列ラッパー"""
+    def __init__(self, rows: dict[int, dict[int, object]]):
+        self._rows = rows
+        self.nrows = (max(rows.keys()) + 1) if rows else 0
+        self.ncols = (max((max(r.keys()) for r in rows.values()), default=-1) + 1) if rows else 0
+
+    def get(self, r: int, c: int, default=None):
+        row = self._rows.get(r)
+        if not row:
+            return default
+        return row.get(c, default)
+
+    def text(self, r: int, c: int) -> str:
+        v = self.get(r, c, '')
+        return '' if v is None else str(v).strip()
+
+    def num(self, r: int, c: int, default=0.0):
+        return safe_float(self.get(r, c), default)
+
+    def find_row(self, keyword: str, col: int = 0, start_row: int = 0) -> int | None:
+        for r in sorted(self._rows.keys()):
+            if r < start_row:
+                continue
+            if keyword in self.text(r, col):
+                return r
+        return None
+
+
+class _XlsxWorkbook:
+    """pandas/openpyxl 不要で .xlsx を高速に読み込むリーダー"""
+    def __init__(self, path: str | Path):
+        self.path = Path(path)
+        self._z = zipfile.ZipFile(self.path, 'r')
+        self._sst: list[str] = []
+        self._sheet_targets: dict[str, str] = {}
+        self.sheet_names: list[str] = []
+        self._load_meta()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.close()
+
+    def close(self):
+        try:
+            self._z.close()
+        except Exception:
+            pass
+
+    def _load_meta(self):
+        names = set(self._z.namelist())
+        if 'xl/sharedStrings.xml' in names:
+            root = ET.fromstring(self._z.read('xl/sharedStrings.xml'))
+            for si in root.findall('m:si', _XLSX_NS):
+                # <rPh>（ふりがな）を除外して本文のみ抽出
+                parts = []
+                for child in si:
+                    tag = child.tag.split('}')[-1]
+                    if tag == 't':
+                        parts.append(child.text or '')
+                    elif tag == 'r':
+                        t = child.find('m:t', _XLSX_NS)
+                        if t is not None and t.text:
+                            parts.append(t.text)
+                self._sst.append(''.join(parts).replace('\n', ' ').strip())
+
+        wb = ET.fromstring(self._z.read('xl/workbook.xml'))
+        rels = ET.fromstring(self._z.read('xl/_rels/workbook.xml.rels'))
+        rmap = {r.attrib['Id']: r.attrib['Target'] for r in rels}
+        rid_attr = '{http://schemas.openxmlformats.org/officeDocument/2006/relationships}id'
+        for sh in wb.findall('.//m:sheet', _XLSX_NS):
+            sname = sh.attrib['name']
+            rid = sh.attrib[rid_attr]
+            target = rmap[rid].lstrip('/')
+            if target not in names:
+                target = 'xl/' + target
+            self.sheet_names.append(sname)
+            self._sheet_targets[sname] = target
+
+    def read_sheet(self, sheet_name: str, max_row: int | None = None) -> _SheetGrid:
+        target = self._sheet_targets[sheet_name]
+        root = ET.fromstring(self._z.read(target))
+        rows: dict[int, dict[int, object]] = {}
+        for row_el in root.findall('.//m:sheetData/m:row', _XLSX_NS):
+            ridx = int(row_el.attrib['r']) - 1
+            if max_row is not None and ridx >= max_row:
+                break
+            rdict: dict[int, object] = {}
+            for c_el in row_el.findall('m:c', _XLSX_NS):
+                ref = c_el.attrib.get('r', '')
+                m = _CELL_COL_RE.match(ref)
+                if not m:
+                    continue
+                cidx = 0
+                for ch in m.group(1):
+                    cidx = cidx * 26 + (ord(ch) - ord('A') + 1)
+                cidx -= 1
+                ctype = c_el.attrib.get('t')
+                if ctype == 'inlineStr':
+                    t_el = c_el.find('.//m:t', _XLSX_NS)
+                    if t_el is not None and t_el.text is not None:
+                        rdict[cidx] = t_el.text.replace('\n', ' ').strip()
+                else:
+                    v_el = c_el.find('m:v', _XLSX_NS)
+                    if v_el is not None and v_el.text is not None:
+                        if ctype == 's':
+                            rdict[cidx] = self._sst[int(v_el.text)]
+                        elif ctype == 'str':
+                            rdict[cidx] = v_el.text.replace('\n', ' ').strip()
+                        else:
+                            rdict[cidx] = v_el.text
+            if rdict:
+                rows[ridx] = rdict
+        return _SheetGrid(rows)
+
+
+def _excel_serial_to_ym(val) -> tuple[int, int] | None:
+    """Excel シリアル日付値（例: 46204 -> 2026-07）またはISO日付文字列を (year, month) に変換"""
+    if val is None or val == '':
+        return None
+    s = str(val).strip()
+    m = re.match(r'^(20\d{2})[-/](\d{1,2})', s)
+    if m:
+        yr, mo = int(m.group(1)), int(m.group(2))
+        if 2015 <= yr <= 2035 and 1 <= mo <= 12:
+            return yr, mo
+    num = safe_float(val)
+    if num is not None and 40000 <= num <= 55000:
+        dt = datetime(1899, 12, 30) + timedelta(days=int(num))
+        if 2015 <= dt.year <= 2035:
+            return dt.year, dt.month
+    return None
 
 # ─────────────────────────────────────────
 # フォーマット判定・期間検出
 # ─────────────────────────────────────────
-# 元号オフセット（元号+年 → 西暦年）
-_GENGO_OFFSET = {'H': 1988, 'R': 2018, 'S': 1925}
-_SHEET_PERIOD_RE = re.compile(r'([HRS])(\d+)\.(\d+)', re.IGNORECASE)
-
-def _parse_gengo_period(sheet_name: str):
-    """
-    '販売電力量(H28.4)'  -> ('1604', '16/4',  '2016年4月')
-    '販売電力量(R3.11)'  -> ('2111', '21/11', '2021年11月')
-    元号年月がなければ None
-    """
-    m = _SHEET_PERIOD_RE.search(sheet_name)
-    if not m:
-        return None
-    gengo, yr, mo = m.group(1).upper(), int(m.group(2)), int(m.group(3))
-    offset = _GENGO_OFFSET.get(gengo)
-    if offset is None:
-        return None
-    year = offset + yr
-    yy   = year % 100
-    return f"{yy:02d}{mo:02d}", f"{yy}/{mo}", f"{year}年{mo}月"
-
-def _find_old_vol_sheet(sheet_names: list) -> tuple:
-    """
-    '販売電力量(H28.4)' 等のシートを探して
-    (シート名, (period, label, label_full)) を返す。なければ None。
-    """
-    for sname in sheet_names:
-        result = _parse_gengo_period(sname)
-        if result and '販売電力量' in sname:
-            return sname, result
-    return None
-
 def era_to_western(era, yr, mo):
     """元号年月 → 西暦年月のタプル。失敗時 None"""
     base = ERA_BASE.get(era.upper())
@@ -159,263 +287,302 @@ def get_era_year_month(sheet_names):
     info = get_era_sheet(sheet_names, '販売電力量')
     return (info[1], info[2]) if info else None
 
-def is_new_format(sheet_names):
-    """新・旧共通判定: '販売電力量'で始まるシートと'販売額'で始まるシートが両方存在"""
+def is_supported_format(sheet_names):
+    """共通判定: '販売電力量'で始まるシートと'販売額'で始まるシートが両方存在"""
     return (get_sheet(sheet_names, '販売電力量') is not None and
             get_sheet(sheet_names, '販売額') is not None)
 
-def detect_period_old_format(xl) -> tuple:
-    """旧フォーマットExcelから期間を検出。シート名の元号年月から直接取得。"""
-    found = _find_old_vol_sheet(xl.sheet_names)
-    return found[1] if found else None
+def _extract_period_from_wb(wb: _XlsxWorkbook, vol_grid: _SheetGrid, vol_sheet: str) -> tuple[str, str, str]:
+    """期間取得: ①シート名元号 ②Row0日付シリアル ③Row0文字列元号 ④Row0 col1 YYYYMM"""
+    era_info = get_era_year_month(wb.sheet_names)
+    if era_info:
+        return make_period_info(*era_info)
 
-def parse_old_format(xl, period: str, label: str, label_full: str) -> dict:
-    """
-    旧フォーマット（～2022年頃）から販売量を抽出。
-    シート名: '販売電力量(H28.4)' 等
-    電圧別・地域別・規制比率・契約変更は None（新フォーマット以降のみ取得可能）
-    """
-    minashi_mwh = shin_mwh = None
+    cell0 = vol_grid.get(0, 0)
+    ym = _excel_serial_to_ym(cell0)
+    if ym:
+        return make_period_info(*ym)
 
-    # 対象シートを特定（'販売電力量' を含むシートを優先）
-    target_sheets = []
-    sheet_info = _find_old_vol_sheet(xl.sheet_names)
-    if sheet_info:
-        target_sheets.append(sheet_info[0])
-    for sname in xl.sheet_names:
-        if '電力量' in sname and sname not in target_sheets:
-            target_sheets.append(sname)
+    GENGO_RE_CELL = re.compile(r'(明治|大正|昭和|平成|令和)(\d+|元)年(\d+)月')
+    ERA_KANJI = {'明治':1868,'大正':1912,'昭和':1926,'平成':1989,'令和':2019}
+    m = GENGO_RE_CELL.search(str(cell0 or ''))
+    if m:
+        yr = 1 if m.group(2) == '元' else int(m.group(2))
+        mo = int(m.group(3))
+        return make_period_info(ERA_KANJI[m.group(1)] + yr - 1, mo)
 
-    for sname in target_sheets:
-        try:
-            df = pd.read_excel(xl, sheet_name=sname, header=None)
-            rows, cols = df.shape
-            # 全国合計行を探す: 5M MWh 以上の値が2列以上並ぶ行
-            for r in range(min(rows, 40)):
-                row_vals = [safe_float(df.iloc[r, c], 0.0) for c in range(min(cols, 40))]
-                big = [v for v in row_vals if v and v > 5_000_000]
-                if len(big) >= 2:
-                    big_sorted = sorted(big, reverse=True)
-                    # みなし > 新電力 の確認（みなしが1.5倍以上）
-                    if big_sorted[0] > big_sorted[1] * 1.5:
-                        minashi_mwh = round(big_sorted[0] / 1e6, 3)
-                        shin_mwh    = round(big_sorted[1] / 1e6, 3)
-                        break
-            if minashi_mwh:
-                break
-        except Exception:
-            continue
+    c1 = safe_float(vol_grid.get(0, 1))
+    if c1 is not None and 201600 <= int(c1) <= 203512:
+        yyyymm = int(c1)
+        return make_period_info(yyyymm // 100, yyyymm % 100)
 
-    if minashi_mwh is None:
-        raise ValueError(
-            f"旧フォーマット: 販売量データが取得できませんでした\n"
-            f"  シート一覧: {xl.sheet_names}"
-        )
+    raise ValueError(f"期間を特定できません: Row0={repr(cell0)}, シート={vol_sheet}")
 
-    total = minashi_mwh + shin_mwh
-    return {
-        'period':      period,
-        'label':       label,
-        'label_full':  label_full,
-        'minashi':     0.0,
-        'shin':        0.0,
-        'diff':        0.0,
-        'minashi_mwh': minashi_mwh,
-        'shin_mwh':    shin_mwh,
-        'minashi_pct': round(minashi_mwh / total * 100, 1) if total > 0 else 0,
-        'shin_pct':    round(shin_mwh    / total * 100, 1) if total > 0 else 0,
-        'vol_breakdown':   None,
-        'price_breakdown': None,
-        'regional':        None,
-        'regulated':       None,
-        'contracts':       None,
-        'switching':       None,
-        '_format': 'old',
-    }
+_AREA_ALIASES = {'東京': ('東京', '東電')}
 
+def _assert_label(actual: str, expected: str, context: str):
+    if expected not in actual:
+        raise ValueError(f"書式変更を検知 ({context}): 期待='{expected}' 実際={actual!r}")
 
-def parse_egc_file(path: str) -> dict:
-    """新・旧フォーマットを自動判定して解析"""
-    xl = pd.ExcelFile(path)
-    if is_new_format(xl.sheet_names):
-        return _parse_new_format(xl)
-    else:
-        raise ValueError(
-            f"未対応のフォーマットです\n"
-            f"  シート: {xl.sheet_names}\n"
-            f"  対応: 販売電力量[(*)] / 販売額[(*)] / 契約変更[(*)] / 規制料金[(*)]"
-        )
+def _assert_area(actual: str, area: str, context: str):
+    candidates = _AREA_ALIASES.get(area, (area,))
+    if not any(c in actual for c in candidates):
+        raise ValueError(f"書式変更を検知 ({context}): 期待={candidates} 実際={actual!r}")
 
-def _parse_new_format(xl: pd.ExcelFile) -> dict:
-    sheets = xl.sheet_names
+def parse_egc_file(path: str | Path) -> dict:
+    """EGC 電力取引報 Excel を検証付きで解析（2016年4月〜最新フォーマット全対応）"""
+    with _XlsxWorkbook(path) as wb:
+        if not is_supported_format(wb.sheet_names):
+            raise ValueError(
+                f"未対応のフォーマットです\n"
+                f"  シート: {wb.sheet_names}\n"
+                f"  対応: 販売電力量 / 販売額 / 契約口数 / 契約変更 / 規制料金"
+            )
+        return _parse_egc_workbook(wb)
 
-    # ── 期間 ──
-    # 旧フォーマットはシート名に元号付き「販売電力量(H30.2)」→ セルRow0に「平成30年2月度」
-    # 新フォーマットはRow0に日付値
+def _parse_egc_workbook(wb: _XlsxWorkbook) -> dict:
+    sheets = wb.sheet_names
     vol_sheet   = get_sheet(sheets, '販売電力量')
     price_sheet = get_sheet(sheets, '販売額')
+    kuchi_sheet = get_sheet(sheets, '契約口数')
     reg_sheet   = get_sheet(sheets, '規制料金')
     chg_sheet   = get_sheet(sheets, '契約変更')
 
-    df_vol = pd.read_excel(xl, sheet_name=vol_sheet, header=None)
+    sv = wb.read_sheet(vol_sheet, max_row=40)
+    period, label, label_full = _extract_period_from_wb(wb, sv, vol_sheet)
 
-    # 期間取得: 優先順位 ①シート名元号 ②Row0日付値 ③Row0文字列元号 ④col1数値YYYYMM
-    era_info = get_era_year_month(sheets)
-    if era_info:
-        year, month = era_info
-        period, label, label_full = make_period_info(year, month)
-    else:
-        cell0 = df_vol.iloc[0, 0]
-        # ② 日付値として変換を試みる
-        period_info = None
-        try:
-            dv = pd.to_datetime(cell0)
-            if pd.notna(dv) and 2015 <= dv.year <= 2030:
-                period_info = make_period_info(dv.year, dv.month)
-        except Exception:
-            pass
-        if period_info is None:
-            # ③ 文字列「令和元年5月度」「平成30年2月度」をパース
-            GENGO_RE_CELL = re.compile(r'(明治|大正|昭和|平成|令和)(\d+|元)年(\d+)月')
-            ERA_KANJI = {'明治':1868,'大正':1912,'昭和':1926,'平成':1989,'令和':2019}
-            m = GENGO_RE_CELL.search(str(cell0))
-            if m:
-                yr  = 1 if m.group(2) == '元' else int(m.group(2))
-                mo  = int(m.group(3))
-                yr_w = ERA_KANJI[m.group(1)] + yr - 1
-                period_info = make_period_info(yr_w, mo)
-        if period_info is None:
-            # ④ col1 に YYYYMM 数値 (例: 201905)
-            try:
-                yyyymm = int(float(df_vol.iloc[0, 1]))
-                if 201600 <= yyyymm <= 203012:
-                    yr_w, mo = yyyymm // 100, yyyymm % 100
-                    period_info = make_period_info(yr_w, mo)
-            except Exception:
-                pass
-        if period_info is None:
-            raise ValueError(f"期間を特定できません: Row0={repr(cell0)}, シート={vol_sheet}")
-        period, label, label_full = period_info
+    # ── 1. 販売電力量 (単位: MWh) ──
+    _assert_label(sv.text(15, 0), '合計', f'{vol_sheet} R15[0]')
+    for i, area in enumerate(AREAS):
+        _assert_area(sv.text(5 + i, 0), area, f'{vol_sheet} R{5+i}[0]')
 
-    # ── 販売電力量 (単位: MWh) ──
-    # 合計行: Row15
-    # cols: 0=区域, 1=み特高, 2=み高圧, 3=み低圧計, 4=み電灯, 5=み電力, 6=み合計, 7=みその他
-    #        8=新特高, 9=新高圧, 10=新低圧計, 11=新電灯, 12=新電力, 13=新合計, 14=新その他
-    #       15=計特高, 16=計高圧, 17=計低圧計, 18=計電灯, 19=計電力, 20=計合計
+    # ヘッダー行(Row3)から旧/中間/新の3世代レイアウトを自動判定
+    h3_col3 = sv.text(3, 3)
+    h3_col6 = sv.text(3, 6)
+    if '低圧計' not in h3_col3:    # 旧(2016/4〜2018/3)
+        _m_tei_d_col, _m_tei_e_col = 3, 4
+        _s_tokko_col, _s_ko_col, _s_tei_d_col, _s_tei_e_col = 7, 8, 9, 10
+        _a_tokko_col, _a_ko_col, _a_tei_d_col, _a_tei_e_col = 13, 14, 15, 16
+    elif '合計' not in h3_col6:    # 中間(2018/4〜2020/3)
+        _m_tei_d_col, _m_tei_e_col = 4, 5
+        _s_tokko_col, _s_ko_col, _s_tei_d_col, _s_tei_e_col = 8, 9, 11, 12
+        _a_tokko_col, _a_ko_col, _a_tei_d_col, _a_tei_e_col = 15, 16, 18, 19
+    else:                          # 新(2020/4〜現在)
+        _m_tei_d_col, _m_tei_e_col = 4, 5
+        _s_tokko_col, _s_ko_col, _s_tei_d_col, _s_tei_e_col = 8, 9, 11, 12
+        _a_tokko_col, _a_ko_col, _a_tei_d_col, _a_tei_e_col = 15, 16, 18, 19
 
-    def v(r, c): return safe_float(df_vol.iloc[r, c], 0.0) if c < df_vol.shape[1] else 0.0
+    m_tokko = sv.num(15, 1);            m_ko    = sv.num(15, 2)
+    m_tei_d = sv.num(15, _m_tei_d_col); m_tei_e = sv.num(15, _m_tei_e_col)
+    s_tokko = sv.num(15, _s_tokko_col); s_ko    = sv.num(15, _s_ko_col)
+    s_tei_d = sv.num(15, _s_tei_d_col); s_tei_e = sv.num(15, _s_tei_e_col)
 
-    # ヘッダー行(Row3)のcol6で「合計」か「その他需要」かを確認してフォーマット判定
-    # 旧(19列):  Row3 col3='低圧',  col6='合計' → みなし合計=col6,  新電力合計=col12, 総合計=col18
-    # 中間(22列): Row3 col3='低圧計', col7='合計' → みなし合計=col7, 新電力合計=col14, 総合計=col21
-    # 新(21列):  Row3 col3='低圧計', col6='合計' → みなし合計=col6,  新電力合計=col13, 総合計=col20
-    _h3_col3 = str(df_vol.iloc[3, 3]) if df_vol.shape[1] > 3 else ''
-    _h3_col6 = str(df_vol.iloc[3, 6]) if df_vol.shape[1] > 6 else ''
-    if '低圧計' not in _h3_col3:   # 旧フォーマット（「低圧」のみ）
-        _m_total_col, _s_total_col, _all_total_col = 6, 12, 18
-        _m_tei_d_col, _m_tei_e_col = 3,  4
-        _s_tokko_col, _s_ko_col    = 7,  8
-        _s_tei_d_col, _s_tei_e_col = 9, 10
-    elif '合計' not in _h3_col6:   # 中間フォーマット（col6=その他需要、col7=合計）
-        _m_total_col, _s_total_col, _all_total_col = 7, 14, 21
-        _m_tei_d_col, _m_tei_e_col = 4,  5
-        _s_tokko_col, _s_ko_col    = 8,  9
-        _s_tei_d_col, _s_tei_e_col = 11, 12
-    else:                          # 新フォーマット（col6=合計、col7=その他需要）
-        _m_total_col, _s_total_col, _all_total_col = 6, 13, 20
-        _m_tei_d_col, _m_tei_e_col = 4,  5
-        _s_tokko_col, _s_ko_col    = 8,  9
-        _s_tei_d_col, _s_tei_e_col = 11, 12
+    # 全期間で「その他需要」を除外した4区分合計に統一（2020/4以降の公式「合計」と完全一致）
+    m_total = m_tokko + m_ko + m_tei_d + m_tei_e
+    s_total = s_tokko + s_ko + s_tei_d + s_tei_e
 
-    m_tokko = v(15, 1);         m_ko = v(15, 2)
-    m_tei_d = v(15, _m_tei_d_col);  m_tei_e = v(15, _m_tei_e_col);  m_total = v(15, _m_total_col)
-    s_tokko = v(15, _s_tokko_col);  s_ko = v(15, _s_ko_col)
-    s_tei_d = v(15, _s_tei_d_col);  s_tei_e = v(15, _s_tei_e_col);  s_total = v(15, _s_total_col)
+    # ── 2. 販売額 (単位: 千円) ──
+    sp = wb.read_sheet(price_sheet, max_row=40)
+    _assert_label(sp.text(5, 0),  '全国', f'{price_sheet} R05[0]')
+    _assert_label(sp.text(11, 0), '全国', f'{price_sheet} R11[0]')
+    for i, area in enumerate(AREAS):
+        _assert_area(sp.text(17 + i, 0), area, f'{price_sheet} R{17+i}[0]')
 
-    # ── 販売額 (単位: 千円) ──
-    df_price = pd.read_excel(xl, sheet_name=price_sheet, header=None)
-    def p(r, c): return safe_float(df_price.iloc[r, c], 0.0)
+    is_old_price = '低圧計' not in sp.text(3, 3)
+    _p_tei_d_col = 3 if is_old_price else 4
+    _p_tei_e_col = 4 if is_old_price else 5
+    _p_total_col = 5 if is_old_price else 6
 
-    # 販売額列構成: 旧(6列)=[区域,特高,高圧,低圧,電灯,電力合計]
-    #              中間/新(7列)=[区域,特高,高圧,低圧計,電灯,電力,合計]
-    ncols_price = df_price.shape[1]
-    _p_total_col = 5 if ncols_price <= 6 else 6   # 合計列
-    _p_tei_d_col = 3 if ncols_price <= 6 else 4   # 電灯列（旧=col3低圧一体, 中間/新=col4電灯）
-    _p_tei_e_col = 4 if ncols_price <= 6 else 5   # 電力列
+    ms_tokko = sp.num(5, 1);            ms_ko    = sp.num(5, 2)
+    ms_tei_d = sp.num(5, _p_tei_d_col); ms_tei_e = sp.num(5, _p_tei_e_col)
+    ms_total = sp.num(5, _p_total_col)
 
-    # みなし全国: Row5
-    ms_tokko = p(5,1);  ms_ko = p(5,2)
-    ms_tei_d = p(5, _p_tei_d_col);  ms_tei_e = p(5, _p_tei_e_col);  ms_total = p(5, _p_total_col)
-    # 新電力全国: Row11
-    ss_tokko = p(11,1);  ss_ko = p(11,2)
-    ss_tei_d = p(11, _p_tei_d_col);  ss_tei_e = p(11, _p_tei_e_col);  ss_total = p(11, _p_total_col)
+    ss_tokko = sp.num(11, 1);            ss_ko    = sp.num(11, 2)
+    ss_tei_d = sp.num(11, _p_tei_d_col); ss_tei_e = sp.num(11, _p_tei_e_col)
+    ss_total = sp.num(11, _p_total_col)
 
-    # ── 地域別単価 ──
+    # ── 3. 地域別（合計単価＋電圧別単価＋みなし/新電力販売量＋シェア）──
     regional = []
     for i, area in enumerate(AREAS):
-        row_vol = 5 + i    # 販売電力量 rows 5-14
-        row_val = 17 + i   # 販売額合計 rows 17-26
-        mwh_m = v(row_vol, _m_total_col)   # みなし合計MWh
-        mwh_s = v(row_vol, _s_total_col)   # 新電力合計MWh
-        mwh_t = v(row_vol, _all_total_col) # 合計MWh（みなし+新電力）
-        sen_t = p(row_val, _p_total_col)  # 地域別合計額
+        rv = 5 + i
+        rp = 17 + i
+        mwh_m = sv.num(rv, 1) + sv.num(rv, 2) + sv.num(rv, _m_tei_d_col) + sv.num(rv, _m_tei_e_col)
+        mwh_s = sv.num(rv, _s_tokko_col) + sv.num(rv, _s_ko_col) + sv.num(rv, _s_tei_d_col) + sv.num(rv, _s_tei_e_col)
+        all_tokko = sv.num(rv, _a_tokko_col)
+        all_ko    = sv.num(rv, _a_ko_col)
+        all_tei_d = sv.num(rv, _a_tei_d_col)
+        all_tei_e = sv.num(rv, _a_tei_e_col)
+        mwh_t = all_tokko + all_ko + all_tei_d + all_tei_e
+        area_sum_ms = mwh_m + mwh_s
 
         regional.append({
-            'area': area,
-            'total': unit_price(sen_t, mwh_t),
-            'minashi_mwh': round(mwh_m / 1e6, 3),
-            'shin_mwh':    round(mwh_s / 1e6, 3),
+            'area':        area,
+            'total':       unit_price(sp.num(rp, _p_total_col), mwh_t),
+            'tokko':       unit_price(sp.num(rp, 1), all_tokko),
+            'ko':          unit_price(sp.num(rp, 2), all_ko),
+            'tei_d':       unit_price(sp.num(rp, _p_tei_d_col), all_tei_d),
+            'tei_e':       unit_price(sp.num(rp, _p_tei_e_col), all_tei_e),
+            'minashi_mwh': round(mwh_m / 1e6, 3),  # 単位: TWh (= 百万MWh)
+            'shin_mwh':    round(mwh_s / 1e6, 3),  # 単位: TWh (= 百万MWh)
+            'shin_pct':    round(mwh_s / area_sum_ms * 100, 1) if area_sum_ms > 0 else 0.0,
         })
 
-    # ── 規制料金比率 ──
+    # ── 4. 契約口数 (単位: 件) ──
+    contract_counts = None
+    if kuchi_sheet:
+        sk = wb.read_sheet(kuchi_sheet, max_row=32)
+        _assert_label(sk.text(5, 0),  '全国', f'{kuchi_sheet} R05[0]')
+        _assert_label(sk.text(11, 0), '全国', f'{kuchi_sheet} R11[0]')
+        is_old_k = '低圧計' not in sk.text(3, 3)
+        _k_d = 3 if is_old_k else 4
+        _k_e = 4 if is_old_k else 5
+        _k_t = 5 if is_old_k else 6
+
+        km_tokko = int(round(sk.num(5, 1)));   km_ko    = int(round(sk.num(5, 2)))
+        km_tei_d = int(round(sk.num(5, _k_d))); km_tei_e = int(round(sk.num(5, _k_e)))
+        km_total = int(round(sk.num(5, _k_t)))
+
+        ks_tokko = int(round(sk.num(11, 1)));   ks_ko    = int(round(sk.num(11, 2)))
+        ks_tei_d = int(round(sk.num(11, _k_d))); ks_tei_e = int(round(sk.num(11, _k_e)))
+        ks_total = int(round(sk.num(11, _k_t)))
+
+        ktot = km_total + ks_total
+        area_counts = []
+        for i, area in enumerate(AREAS):
+            _assert_area(sk.text(17 + i, 0), area, f'{kuchi_sheet} R{17+i}[0]')
+            area_counts.append({'area': area, 'total': int(round(sk.num(17 + i, _k_t)))})
+
+        contract_counts = {
+            'm_total': km_total, 's_total': ks_total,
+            'm_tokko': km_tokko, 'm_ko': km_ko, 'm_tei_d': km_tei_d, 'm_tei_e': km_tei_e,
+            's_tokko': ks_tokko, 's_ko': ks_ko, 's_tei_d': ks_tei_d, 's_tei_e': ks_tei_e,
+            'shin_count_pct':      round(ks_total / ktot * 100, 1) if ktot > 0 else 0.0,
+            'm_kwh_per_contract_d': round(m_tei_d * 1000.0 / km_tei_d, 1) if km_tei_d > 0 else None,
+            's_kwh_per_contract_d': round(s_tei_d * 1000.0 / ks_tei_d, 1) if ks_tei_d > 0 else None,
+            'm_yen_per_contract_d': round(ms_tei_d * 1000.0 / km_tei_d, 0) if km_tei_d > 0 else None,
+            's_yen_per_contract_d': round(ss_tei_d * 1000.0 / ks_tei_d, 0) if ks_tei_d > 0 else None,
+            'areas': area_counts,
+        }
+
+    # ── 5. 規制料金比率・経過措置単価（全国） ──
+    reg_areas = AREAS + ['全国']
     if reg_sheet:
-        df_reg = pd.read_excel(xl, sheet_name=reg_sheet, header=None)
-        reg_areas = AREAS + ['全国']
+        sr = wb.read_sheet(reg_sheet, max_row=15)
+        _assert_label(sr.text(4, 1),  '経過措置',     f'{reg_sheet} R04[1]')
+        _assert_label(sr.text(7, 1),  '自由料金比率', f'{reg_sheet} R07[1]')
+        _assert_label(sr.text(2, 22), '全国',         f'{reg_sheet} R02[22]')
+
         free_d, free_e = [], []
         for i in range(len(reg_areas)):
-            col_d = 2 + i * 2
-            col_e = 3 + i * 2
-            free_d.append(safe_float(df_reg.iloc[7, col_d]))
-            free_e.append(safe_float(df_reg.iloc[7, col_e]))
+            free_d.append(safe_float(sr.get(7, 2 + i * 2)))
+            free_e.append(safe_float(sr.get(7, 3 + i * 2)))
+
+        reg_vol_d = sr.num(4, 22); reg_vol_e = sr.num(4, 23)
+        reg_sen_d = sr.num(8, 22); reg_sen_e = sr.num(8, 23)
+        reg_cnt_d = int(round(sr.num(9, 22))) if sr.num(9, 22) else None
+        reg_cnt_e = int(round(sr.num(9, 23))) if sr.num(9, 23) else None
+
+        reg_price_d  = unit_price(reg_sen_d, reg_vol_d) if reg_vol_d > 0 and reg_sen_d > 0 else None
+        reg_price_e  = unit_price(reg_sen_e, reg_vol_e) if reg_vol_e > 0 and reg_sen_e > 0 else None
+        free_vol_d   = m_tei_d - reg_vol_d
+        free_sen_d   = ms_tei_d - reg_sen_d
+        free_vol_e   = m_tei_e - reg_vol_e
+        free_sen_e   = ms_tei_e - reg_sen_e
+        free_price_d = unit_price(free_sen_d, free_vol_d) if free_vol_d > 0 and free_sen_d > 0 else None
+        free_price_e = unit_price(free_sen_e, free_vol_e) if free_vol_e > 0 and free_sen_e > 0 else None
     else:
-        reg_areas = AREAS + ['全国']
         free_d = [None] * len(reg_areas)
         free_e = [None] * len(reg_areas)
+        reg_price_d = reg_price_e = free_price_d = free_price_e = None
+        reg_cnt_d = reg_cnt_e = None
 
-    # ── 契約変更・スイッチング（シートがない旧ファイルはゼロ埋め）──
+    # ── 6. 契約変更・スイッチング（一般送配電＋社内変更含む） ──
     if chg_sheet:
-        df_chg = pd.read_excel(xl, sheet_name=chg_sheet, header=None)
-        def c(r, col): return safe_float(df_chg.iloc[r, col], 0)
+        sc = wb.read_sheet(chg_sheet, max_row=30)
+        _assert_label(sc.text(3, 13), '合計',   f'{chg_sheet} R03[13]')
+        _assert_label(sc.text(8, 0),  'みなし', f'{chg_sheet} R08[0]')
+        _assert_label(sc.text(12, 0), 'その他', f'{chg_sheet} R12[0]')
+        _assert_label(sc.text(19, 0), 'みなし', f'{chg_sheet} R19[0]')
+
         contracts = {
-            'minashi_new':    int(c(8,13) + c(9,13)),
-            'minashi_cancel': int(c(10,13) + c(11,13)),
-            'shin_new':       int(c(12,13) + c(13,13)),
-            'shin_cancel':    int(c(14,13) + c(15,13)),
+            'dso_new':        int(round(sc.num(4, 13) + sc.num(5, 13))),
+            'dso_cancel':     int(round(sc.num(6, 13) + sc.num(7, 13))),
+            'minashi_new':    int(round(sc.num(8, 13) + sc.num(9, 13))),
+            'minashi_cancel': int(round(sc.num(10, 13) + sc.num(11, 13))),
+            'shin_new':       int(round(sc.num(12, 13) + sc.num(13, 13))),
+            'shin_cancel':    int(round(sc.num(14, 13) + sc.num(15, 13))),
         }
         switching = {
-            'minashi_to_shin': int(c(19, 13)),
-            'shin_to_minashi': int(c(20, 13)),
-            'shin_to_shin':    int(c(21, 13)),
+            'minashi_to_shin':      int(round(sc.num(19, 13))),
+            'shin_to_minashi':      int(round(sc.num(20, 13))),
+            'shin_to_shin':         int(round(sc.num(21, 13))),
+            'internal_reg_to_free': int(round(sc.num(25, 13))) if '特定小売' in sc.text(25, 1) else 0,
+            'internal_free_to_reg': int(round(sc.num(26, 13))) if 'その他'   in sc.text(26, 1) else 0,
         }
     else:
-        contracts = {'minashi_new':0,'minashi_cancel':0,'shin_new':0,'shin_cancel':0}
-        switching = {'minashi_to_shin':0,'shin_to_minashi':0,'shin_to_shin':0}
+        contracts = {'dso_new':0,'dso_cancel':0,'minashi_new':0,'minashi_cancel':0,'shin_new':0,'shin_cancel':0}
+        switching = {'minashi_to_shin':0,'shin_to_minashi':0,'shin_to_shin':0,'internal_reg_to_free':0,'internal_free_to_reg':0}
 
-    # ── 集計 ──
+    # ── 7. 域外みなし小売（2026年1月度〜新設テーブル） ──
+    ekigai = None
+    ek_vol_hdr = sv.find_row('域外みなし', col=0, start_row=16)
+    ek_prc_hdr = sp.find_row('域外みなし', col=0, start_row=28)
+    if ek_vol_hdr is not None:
+        r_nat = sv.find_row('全国計', col=0, start_row=ek_vol_hdr)
+        r_area = sv.find_row('域外みなし', col=0, start_row=(r_nat + 1) if r_nat is not None else ek_vol_hdr + 1)
+        r_all = sv.find_row('全体', col=0, start_row=r_area) if r_area is not None else None
+        r_pnat = sp.find_row('全国計', col=0, start_row=ek_prc_hdr) if ek_prc_hdr is not None else None
+        if r_nat is not None:
+            ek_tokko = sv.num(r_nat, 1); ek_ko = sv.num(r_nat, 2)
+            ek_tei_d = sv.num(r_nat, 4); ek_tei_e = sv.num(r_nat, 5)
+            ek_tot   = sv.num(r_nat, 6) or (ek_tokko + ek_ko + ek_tei_d + ek_tei_e)
+
+            ep_tokko = sp.num(r_pnat, 1) if r_pnat is not None else 0.0
+            ep_ko    = sp.num(r_pnat, 2) if r_pnat is not None else 0.0
+            ep_tei_d = sp.num(r_pnat, 4) if r_pnat is not None else 0.0
+            ep_tei_e = sp.num(r_pnat, 5) if r_pnat is not None else 0.0
+            ep_tot   = sp.num(r_pnat, 6) if r_pnat is not None else 0.0
+
+            ek_areas = []
+            if r_area is not None and r_all is not None:
+                for i, area in enumerate(AREAS):
+                    av = sv.num(r_area, 1 + i)
+                    tv = sv.num(r_all, 1 + i)
+                    ek_areas.append({
+                        'area':       area,
+                        'ekigai_twh': round(av / 1e6, 3),
+                        'total_twh':  round(tv / 1e6, 3),
+                        'share_pct':  round(av / tv * 100, 2) if tv > 0 else 0.0,
+                    })
+            ekigai = {
+                'total_twh':   round(ek_tot / 1e6, 3),
+                'tokko_twh':   round(ek_tokko / 1e6, 3),
+                'ko_twh':      round(ek_ko / 1e6, 3),
+                'tei_d_twh':   round(ek_tei_d / 1e6, 3),
+                'tei_e_twh':   round(ek_tei_e / 1e6, 3),
+                'unit_price':  unit_price(ep_tot, ek_tot) if ep_tot > 0 else None,
+                'price_tokko': unit_price(ep_tokko, ek_tokko) if ep_tokko > 0 else None,
+                'price_ko':    unit_price(ep_ko, ek_ko) if ep_ko > 0 else None,
+                'price_tei_d': unit_price(ep_tei_d, ek_tei_d) if ep_tei_d > 0 else None,
+                'price_tei_e': unit_price(ep_tei_e, ek_tei_e) if ep_tei_e > 0 else None,
+                'areas':       ek_areas,
+            }
+
+    # ── 8. 集計 ──
     minashi_unit = unit_price(ms_total, m_total)
     shin_unit    = unit_price(ss_total, s_total)
 
     return {
-        'period':    period,
-        'label':     label,
-        'label_full': label_full,
-        'minashi':   minashi_unit,
-        'shin':      shin_unit,
-        'diff':      round(shin_unit - minashi_unit, 3),
+        'period':      period,
+        'label':       label,
+        'label_full':  label_full,
+        'minashi':     minashi_unit,
+        'shin':        shin_unit,
+        'diff':        round(shin_unit - minashi_unit, 3),
         'minashi_mwh': round(m_total / 1e6, 3),
         'shin_mwh':    round(s_total / 1e6, 3),
-        'minashi_pct': round(m_total / (m_total + s_total) * 100, 1),
-        'shin_pct':    round(s_total / (m_total + s_total) * 100, 1),
+        'minashi_pct': round(m_total / (m_total + s_total) * 100, 1) if (m_total + s_total) > 0 else 0.0,
+        'shin_pct':    round(s_total / (m_total + s_total) * 100, 1) if (m_total + s_total) > 0 else 0.0,
         'vol_breakdown': {
             'minashi': {'tokko': round(m_tokko/1e6,3), 'ko': round(m_ko/1e6,3),
                         'tei_d': round(m_tei_d/1e6,3), 'tei_e': round(m_tei_e/1e6,3)},
@@ -432,67 +599,73 @@ def _parse_new_format(xl: pd.ExcelFile) -> dict:
                         'tei_d': unit_price(ss_tei_d, s_tei_d),
                         'tei_e': unit_price(ss_tei_e, s_tei_e)},
         },
-        'regional':  regional,
+        'regional':        regional,
+        'contract_counts': contract_counts,
         'regulated': {
             'areas':        reg_areas,
             'free_ratio_d': free_d,
             'free_ratio_e': free_e,
+            'reg_price_d':  reg_price_d,
+            'free_price_d': free_price_d,
+            'reg_price_e':  reg_price_e,
+            'free_price_e': free_price_e,
+            'reg_count_d':  reg_cnt_d,
+            'reg_count_e':  reg_cnt_e,
         },
-        'contracts':  contracts,
-        'switching':  switching,
+        'contracts': contracts,
+        'switching': switching,
+        'ekigai':    ekigai,
     }
 
 # ─────────────────────────────────────────
 # data.json 更新
 # ─────────────────────────────────────────
+_TS_KEYS = [
+    'price_ts', 'share_ts', 'vol_ts', 'vol_price_ts',
+    'regional_ts', 'regulated_ts', 'contracts_ts', 'switching_ts',
+    'contracts_count_ts', 'ekigai_ts',
+]
+
+def _empty_data_dict() -> dict:
+    d = {k: [] for k in _TS_KEYS}
+    d['latest'] = {}
+    d['meta'] = {'last_updated': '', 'source': 'EGC 電力・ガス取引監視等委員会', 'source_files': {}}
+    return d
+
+def _remove_label_from_data_obj(data: dict, label: str):
+    for key in _TS_KEYS:
+        data[key] = [d for d in data.get(key, []) if d.get('label') != label]
+
 def _remove_label_from_data(label: str):
-    """指定ラベルのエントリを全時系列から削除（_r 上書き用）"""
+    """指定ラベルのエントリを全時系列から削除（上書き用）"""
     if not DATA_FILE.exists():
         return
     with open(DATA_FILE, encoding='utf-8') as f:
         data = json.load(f)
-    for key in ['price_ts','share_ts','vol_ts','vol_price_ts',
-                'regional_ts','regulated_ts','contracts_ts','switching_ts']:
-        data[key] = [d for d in data.get(key, []) if d.get('label') != label]
+    _remove_label_from_data_obj(data, label)
     with open(DATA_FILE, 'w', encoding='utf-8') as f:
         json.dump(data, f, ensure_ascii=False, indent=2)
 
-def update_data_json(new_entry: dict):
-    if DATA_FILE.exists():
-        with open(DATA_FILE, encoding='utf-8') as f:
-            data = json.load(f)
-    else:
-        data = {}
-
-    # デフォルト初期化
-    for key in ['price_ts', 'share_ts', 'vol_ts', 'vol_price_ts',
-                'regional_ts', 'regulated_ts', 'contracts_ts', 'switching_ts']:
+def _merge_entry_into_data(data: dict, new_entry: dict, source_fname: str | None = None, overwrite: bool = False):
+    for key in _TS_KEYS:
         data.setdefault(key, [])
     data.setdefault('latest', {})
     data.setdefault('meta', {})
 
     lbl = new_entry['label']
+    if overwrite:
+        _remove_label_from_data_obj(data, lbl)
+
     existing = {d['label'] for d in data['price_ts']}
     is_new = lbl not in existing
 
-    is_old_format = new_entry.get('_format') == 'old'
-
     if is_new:
-        # ── price_ts ──
-        # 旧フォーマットは単価0.0のため、既存 price_ts に同ラベルがあれば単価はそちらを維持
-        existing_price = next((d for d in data['price_ts'] if d['label'] == lbl), None)
-        if existing_price and is_old_format:
-            # 単価は既存値を維持、MWhだけ share_ts に追加
-            pass
-        else:
-            data['price_ts'].append({
-                'label':   lbl,
-                'minashi': new_entry['minashi'],
-                'shin':    new_entry['shin'],
-                'diff':    new_entry['diff'],
-            })
-
-        # ── share_ts（MWh量 + シェア%）──
+        data['price_ts'].append({
+            'label':   lbl,
+            'minashi': new_entry['minashi'],
+            'shin':    new_entry['shin'],
+            'diff':    new_entry['diff'],
+        })
         data['share_ts'].append({
             'label':       lbl,
             'minashi_pct': new_entry['minashi_pct'],
@@ -500,103 +673,147 @@ def update_data_json(new_entry: dict):
             'minashi_mwh': new_entry['minashi_mwh'],
             'shin_mwh':    new_entry['shin_mwh'],
         })
+        vb = new_entry['vol_breakdown']
+        data['vol_ts'].append({
+            'label': lbl,
+            'm_tokko': vb['minashi']['tokko'], 'm_ko': vb['minashi']['ko'],
+            'm_tei_d': vb['minashi']['tei_d'], 'm_tei_e': vb['minashi']['tei_e'],
+            's_tokko': vb['shin']['tokko'],    's_ko': vb['shin']['ko'],
+            's_tei_d': vb['shin']['tei_d'],    's_tei_e': vb['shin']['tei_e'],
+        })
+        pb = new_entry['price_breakdown']
+        data['vol_price_ts'].append({
+            'label': lbl,
+            'm_tokko': pb['minashi']['tokko'], 'm_ko': pb['minashi']['ko'],
+            'm_tei_d': pb['minashi']['tei_d'], 'm_tei_e': pb['minashi']['tei_e'],
+            's_tokko': pb['shin']['tokko'],    's_ko': pb['shin']['ko'],
+            's_tei_d': pb['shin']['tei_d'],    's_tei_e': pb['shin']['tei_e'],
+        })
+        data['regional_ts'].append({
+            'label': lbl,
+            'areas': [{
+                'area':        r['area'],
+                'total':       r['total'],
+                'tokko':       r.get('tokko'),
+                'ko':          r.get('ko'),
+                'tei_d':       r.get('tei_d'),
+                'tei_e':       r.get('tei_e'),
+                'minashi_mwh': r['minashi_mwh'],
+                'shin_mwh':    r['shin_mwh'],
+                'shin_pct':    r.get('shin_pct'),
+            } for r in new_entry['regional']],
+        })
+        reg = new_entry['regulated']
+        idx_jp = reg['areas'].index('全国')
+        fd = reg['free_ratio_d'][idx_jp]
+        fe = reg['free_ratio_e'][idx_jp]
+        data['regulated_ts'].append({
+            'label':        lbl,
+            'free_d':       fd,
+            'free_e':       fe,
+            'free_d_pct':   round(fd * 100, 1) if fd is not None else None,
+            'free_e_pct':   round(fe * 100, 1) if fe is not None else None,
+            'reg_price_d':  reg.get('reg_price_d'),
+            'free_price_d': reg.get('free_price_d'),
+            'reg_price_e':  reg.get('reg_price_e'),
+            'free_price_e': reg.get('free_price_e'),
+            'reg_count_d':  reg.get('reg_count_d'),
+            'reg_count_e':  reg.get('reg_count_e'),
+        })
+        con = new_entry['contracts']
+        data['contracts_ts'].append({
+            'label':          lbl,
+            'dso_new':        con.get('dso_new', 0),
+            'dso_cancel':     con.get('dso_cancel', 0),
+            'net_dso':        con.get('dso_new', 0) - con.get('dso_cancel', 0),
+            'minashi_new':    con['minashi_new'],
+            'minashi_cancel': con['minashi_cancel'],
+            'shin_new':       con['shin_new'],
+            'shin_cancel':    con['shin_cancel'],
+            'net_minashi':    con['minashi_new'] - con['minashi_cancel'],
+            'net_shin':       con['shin_new']    - con['shin_cancel'],
+        })
+        sw = new_entry['switching']
+        data['switching_ts'].append({
+            'label':                lbl,
+            'minashi_to_shin':      sw['minashi_to_shin'],
+            'shin_to_minashi':      sw['shin_to_minashi'],
+            'shin_to_shin':         sw['shin_to_shin'],
+            'net':                  sw['minashi_to_shin'] - sw['shin_to_minashi'],
+            'internal_reg_to_free': sw.get('internal_reg_to_free', 0),
+            'internal_free_to_reg': sw.get('internal_free_to_reg', 0),
+            'internal_net':         sw.get('internal_reg_to_free', 0) - sw.get('internal_free_to_reg', 0),
+        })
+        cc = new_entry.get('contract_counts')
+        if cc:
+            data['contracts_count_ts'].append({
+                'label':                lbl,
+                'm_total':              cc['m_total'],
+                's_total':              cc['s_total'],
+                'm_tokko':              cc['m_tokko'],
+                'm_ko':                 cc['m_ko'],
+                'm_tei_d':              cc['m_tei_d'],
+                'm_tei_e':              cc['m_tei_e'],
+                's_tokko':              cc['s_tokko'],
+                's_ko':                 cc['s_ko'],
+                's_tei_d':              cc['s_tei_d'],
+                's_tei_e':              cc['s_tei_e'],
+                'shin_count_pct':       cc['shin_count_pct'],
+                'm_kwh_per_contract_d': cc['m_kwh_per_contract_d'],
+                's_kwh_per_contract_d': cc['s_kwh_per_contract_d'],
+                'm_yen_per_contract_d': cc['m_yen_per_contract_d'],
+                's_yen_per_contract_d': cc['s_yen_per_contract_d'],
+            })
+        ek = new_entry.get('ekigai')
+        if ek:
+            data['ekigai_ts'].append({
+                'label':       lbl,
+                'total_twh':   ek['total_twh'],
+                'tokko_twh':   ek['tokko_twh'],
+                'ko_twh':      ek['ko_twh'],
+                'tei_d_twh':   ek['tei_d_twh'],
+                'tei_e_twh':   ek['tei_e_twh'],
+                'unit_price':  ek['unit_price'],
+                'price_tokko': ek['price_tokko'],
+                'price_ko':    ek['price_ko'],
+                'price_tei_d': ek['price_tei_d'],
+                'price_tei_e': ek['price_tei_e'],
+                'areas':       ek['areas'],
+            })
 
-        if not is_old_format:
-            # ── vol_ts（電圧別 販売量 時系列）── 新フォーマットのみ
-            vb = new_entry['vol_breakdown']
-            data['vol_ts'].append({
-                'label': lbl,
-                'm_tokko': vb['minashi']['tokko'], 'm_ko': vb['minashi']['ko'],
-                'm_tei_d': vb['minashi']['tei_d'], 'm_tei_e': vb['minashi']['tei_e'],
-                's_tokko': vb['shin']['tokko'],    's_ko': vb['shin']['ko'],
-                's_tei_d': vb['shin']['tei_d'],    's_tei_e': vb['shin']['tei_e'],
-            })
-            # ── vol_price_ts（電圧別 単価 時系列）──
-            pb = new_entry['price_breakdown']
-            data['vol_price_ts'].append({
-                'label': lbl,
-                'm_tokko': pb['minashi']['tokko'], 'm_ko': pb['minashi']['ko'],
-                'm_tei_d': pb['minashi']['tei_d'], 'm_tei_e': pb['minashi']['tei_e'],
-                's_tokko': pb['shin']['tokko'],    's_ko': pb['shin']['ko'],
-                's_tei_d': pb['shin']['tei_d'],    's_tei_e': pb['shin']['tei_e'],
-            })
-            # ── regional_ts（地域別 単価 + MWh 時系列）──
-            data['regional_ts'].append({
-                'label': lbl,
-                'areas': [{
-                    'area':        r['area'],
-                    'total':       r['total'],
-                    'minashi_mwh': r['minashi_mwh'],
-                    'shin_mwh':    r['shin_mwh'],
-                } for r in new_entry['regional']],
-            })
-            # ── regulated_ts（全国の自由料金比率 時系列）──
-            reg = new_entry['regulated']
-            idx_jp = reg['areas'].index('全国')
-            data['regulated_ts'].append({
-                'label':  lbl,
-                'free_d': reg['free_ratio_d'][idx_jp],
-                'free_e': reg['free_ratio_e'][idx_jp],
-            })
-            # ── contracts_ts（新規・解約 時系列）──
-            con = new_entry['contracts']
-            data['contracts_ts'].append({
-                'label':          lbl,
-                'minashi_new':    con['minashi_new'],
-                'minashi_cancel': con['minashi_cancel'],
-                'shin_new':       con['shin_new'],
-                'shin_cancel':    con['shin_cancel'],
-                'net_minashi':    con['minashi_new'] - con['minashi_cancel'],
-                'net_shin':       con['shin_new']    - con['shin_cancel'],
-            })
-            # ── switching_ts（スイッチング 時系列）──
-            sw = new_entry['switching']
-            data['switching_ts'].append({
-                'label':           lbl,
-                'minashi_to_shin': sw['minashi_to_shin'],
-                'shin_to_minashi': sw['shin_to_minashi'],
-                'shin_to_shin':    sw['shin_to_shin'],
-                'net':             sw['minashi_to_shin'] - sw['shin_to_minashi'],
-            })
-
-        fmt_tag = " [旧フォーマット・MWhのみ]" if is_old_format else ""
-        print(f"  ✓ 追加: {lbl}{fmt_tag}")
-    else:
-        print(f"  ⚠ {lbl} は既に存在 → latest のみ更新")
-
-    # latest を更新（新エントリが現在の latest より新しい月の場合のみ上書き）
-    def lbl_to_int(l):
-        yy, mm = l.split('/')
-        yr = 2000 + int(yy) if int(yy) <= 30 else 1900 + int(yy)
-        return yr * 100 + int(mm)
     cur_latest_lbl = data['latest'].get('label', '00/1')
-    if lbl_to_int(lbl) >= lbl_to_int(cur_latest_lbl):
+    if label_to_int(lbl) >= label_to_int(cur_latest_lbl):
         data['latest'] = new_entry
-    # ソート（期間順）
-    def sort_key(d):
-        lbl2 = d['label']
-        yr, mo = lbl2.split('/') if '/' in lbl2 else (lbl2[:2], lbl2[2:])
-        return int(yr) * 100 + int(mo)
-    for key in ['price_ts', 'share_ts', 'vol_ts', 'vol_price_ts',
-                'regional_ts', 'regulated_ts', 'contracts_ts', 'switching_ts']:
-        data[key].sort(key=sort_key)
 
-    # last_updated はソート後の price_ts 末尾（= 最新月）から取得
+    for key in _TS_KEYS:
+        data[key].sort(key=lambda d: label_to_int(d['label']))
+
     if data['price_ts']:
-        newest_lbl = data['price_ts'][-1]['label']  # ソート後なので末尾が最新
+        newest_lbl = data['price_ts'][-1]['label']
         yy, mm = newest_lbl.split('/')
         yr = 2000 + int(yy) if int(yy) <= 30 else 1900 + int(yy)
         newest_full = f"{yr}年{int(mm)}月"
     else:
         newest_full = new_entry['label_full']
+
     meta = data.setdefault('meta', {})
     meta['last_updated'] = newest_full
     meta['source'] = 'EGC 電力・ガス取引監視等委員会'
+    if source_fname:
+        sf = meta.setdefault('source_files', {})
+        sf[lbl] = source_fname
 
+def update_data_json(new_entry: dict, source_fname: str | None = None, overwrite: bool = False):
+    if DATA_FILE.exists():
+        with open(DATA_FILE, encoding='utf-8') as f:
+            data = json.load(f)
+    else:
+        data = _empty_data_dict()
 
+    _merge_entry_into_data(data, new_entry, source_fname=source_fname, overwrite=overwrite)
     with open(DATA_FILE, 'w', encoding='utf-8') as f:
         json.dump(data, f, ensure_ascii=False, indent=2)
-    print(f"  ✓ data.json 更新完了 (price_ts: {len(data['price_ts'])}件, vol_ts: {len(data['vol_ts'])}件)")
+    print(f"  ✓ data.json 更新完了 (price_ts: {len(data['price_ts'])}件, latest: {data['meta']['last_updated']})")
     return data
 
 # ─────────────────────────────────────────
@@ -604,37 +821,37 @@ def update_data_json(new_entry: dict):
 # ─────────────────────────────────────────
 def export_csv(data: dict, out_path: Path = None) -> Path:
     """
-    data.json の全時系列（price_ts, share_ts, vol_ts, vol_price_ts,
-    regional_ts, regulated_ts, contracts_ts, switching_ts）を
-    label（年月）をキーに横結合し、1枚のCSVに出力する。
-
-    regional_ts は地域別ネスト配列のため、
-    '{地域名}_単価' '{地域名}_みなしMWh' '{地域名}_新電力MWh' の形で列展開する。
+    data.json の全時系列を label（年月）をキーに横結合し、Excel対応(UTF-8 BOM)で1枚のCSVに出力する。
     """
     out_path = out_path or CSV_FILE
-
-    # label -> 行データ の辞書をマージしていく
     rows: dict[str, dict] = {}
 
     def get(lbl):
-        return rows.setdefault(lbl, {'label': lbl})
+        return rows.setdefault(lbl, {'年月': label_to_ym(lbl), 'label': lbl})
 
-    # ── price_ts: みなし/新電力 単価、価格差 ──
     for d in data.get('price_ts', []):
         r = get(d['label'])
         r['みなし単価_円kWh'] = d.get('minashi')
         r['新電力単価_円kWh'] = d.get('shin')
         r['単価差_円kWh']    = d.get('diff')
 
-    # ── share_ts: シェア%、MWh ──
     for d in data.get('share_ts', []):
         r = get(d['label'])
-        r['みなしシェア_%']  = d.get('minashi_pct')
-        r['新電力シェア_%']  = d.get('shin_pct')
+        r['みなしシェア_%']   = d.get('minashi_pct')
+        r['新電力シェア_%']   = d.get('shin_pct')
         r['みなし販売量_TWh'] = d.get('minashi_mwh')
         r['新電力販売量_TWh'] = d.get('shin_mwh')
 
-    # ── vol_ts: 電圧別 販売量（新フォーマットのみ）──
+    for d in data.get('contracts_count_ts', []):
+        r = get(d['label'])
+        r['みなし契約口数_件']          = d.get('m_total')
+        r['新電力契約口数_件']          = d.get('s_total')
+        r['新電力契約口数シェア_%']     = d.get('shin_count_pct')
+        r['みなし電灯_月間使用量_kWh口'] = d.get('m_kwh_per_contract_d')
+        r['新電力電灯_月間使用量_kWh口'] = d.get('s_kwh_per_contract_d')
+        r['みなし電灯_月額売上_円口']   = d.get('m_yen_per_contract_d')
+        r['新電力電灯_月額売上_円口']   = d.get('s_yen_per_contract_d')
+
     vol_cols = {
         'm_tokko': 'みなし_特高_TWh', 'm_ko': 'みなし_高圧_TWh',
         'm_tei_d': 'みなし_電灯_TWh', 'm_tei_e': 'みなし_電力_TWh',
@@ -643,10 +860,9 @@ def export_csv(data: dict, out_path: Path = None) -> Path:
     }
     for d in data.get('vol_ts', []):
         r = get(d['label'])
-        for k, label in vol_cols.items():
-            r[label] = d.get(k)
+        for k, col in vol_cols.items():
+            r[col] = d.get(k)
 
-    # ── vol_price_ts: 電圧別 単価（新フォーマットのみ）──
     price_cols = {
         'm_tokko': 'みなし_特高_単価', 'm_ko': 'みなし_高圧_単価',
         'm_tei_d': 'みなし_電灯_単価', 'm_tei_e': 'みなし_電力_単価',
@@ -655,54 +871,71 @@ def export_csv(data: dict, out_path: Path = None) -> Path:
     }
     for d in data.get('vol_price_ts', []):
         r = get(d['label'])
-        for k, label in price_cols.items():
-            r[label] = d.get(k)
+        for k, col in price_cols.items():
+            r[col] = d.get(k)
 
-    # ── regional_ts: 地域別 単価 + MWh（地域名を列名にプレフィックス展開）──
     for d in data.get('regional_ts', []):
         r = get(d['label'])
-        for area_entry in d.get('areas', []):
-            area = area_entry.get('area', '')
-            r[f'{area}_単価_円kWh']    = area_entry.get('total')
-            r[f'{area}_みなしMWh_TWh'] = area_entry.get('minashi_mwh')
-            r[f'{area}_新電力MWh_TWh'] = area_entry.get('shin_mwh')
+        for a in d.get('areas', []):
+            area = a.get('area', '')
+            r[f'{area}_単価_円kWh']       = a.get('total')
+            r[f'{area}_高圧単価_円kWh']   = a.get('ko')
+            r[f'{area}_電灯単価_円kWh']   = a.get('tei_d')
+            r[f'{area}_みなし販売量_TWh'] = a.get('minashi_mwh')
+            r[f'{area}_新電力販売量_TWh'] = a.get('shin_mwh')
+            r[f'{area}_新電力シェア_%']   = a.get('shin_pct')
 
-    # ── regulated_ts: 全国 自由料金比率 ──
     for d in data.get('regulated_ts', []):
         r = get(d['label'])
-        r['自由料金比率_電灯_%'] = d.get('free_d')
-        r['自由料金比率_電力_%'] = d.get('free_e')
+        fd_pct = d.get('free_d_pct')
+        if fd_pct is None and d.get('free_d') is not None:
+            fd_pct = round(d['free_d'] * 100, 1)
+        fe_pct = d.get('free_e_pct')
+        if fe_pct is None and d.get('free_e') is not None:
+            fe_pct = round(d['free_e'] * 100, 1)
+        r['自由料金比率_電灯_%']     = fd_pct
+        r['自由料金比率_電力_%']     = fe_pct
+        r['経過措置_電灯単価_円kWh'] = d.get('reg_price_d')
+        r['みなし自由_電灯単価_円kWh'] = d.get('free_price_d')
+        r['経過措置_電力単価_円kWh'] = d.get('reg_price_e')
+        r['みなし自由_電力単価_円kWh'] = d.get('free_price_e')
+        r['経過措置_電灯契約口数']   = d.get('reg_count_d')
+        r['経過措置_電力契約口数']   = d.get('reg_count_e')
 
-    # ── contracts_ts: 新規・解約契約数 ──
     for d in data.get('contracts_ts', []):
         r = get(d['label'])
-        r['みなし_新規契約数'] = d.get('minashi_new')
-        r['みなし_解約数']    = d.get('minashi_cancel')
-        r['新電力_新規契約数'] = d.get('shin_new')
-        r['新電力_解約数']    = d.get('shin_cancel')
-        r['みなし_純増数']    = d.get('net_minashi')
-        r['新電力_純増数']    = d.get('net_shin')
+        r['一般送配電_新規契約数']     = d.get('dso_new')
+        r['一般送配電_解約数']         = d.get('dso_cancel')
+        r['域内みなし_新規契約数']     = d.get('minashi_new')
+        r['域内みなし_解約数']         = d.get('minashi_cancel')
+        r['その他小売_新規契約数']     = d.get('shin_new')
+        r['その他小売_解約数']         = d.get('shin_cancel')
+        r['域内みなし_純増数']         = d.get('net_minashi')
+        r['その他小売_純増数']         = d.get('net_shin')
 
-    # ── switching_ts: スイッチング動向 ──
     for d in data.get('switching_ts', []):
         r = get(d['label'])
-        r['みなし→新電力_件数'] = d.get('minashi_to_shin')
-        r['新電力→みなし_件数'] = d.get('shin_to_minashi')
-        r['新電力→新電力_件数'] = d.get('shin_to_shin')
-        r['スイッチング純流出入_件数'] = d.get('net')
+        r['域内みなし→その他小売_件数'] = d.get('minashi_to_shin')
+        r['その他小売→域内みなし_件数'] = d.get('shin_to_minashi')
+        r['その他小売→その他小売_件数'] = d.get('shin_to_shin')
+        r['スイッチング純流出入_件数']  = d.get('net')
+        r['社内変更_規制→自由_件数']    = d.get('internal_reg_to_free')
+        r['社内変更_自由→規制_件数']    = d.get('internal_free_to_reg')
+
+    for d in data.get('ekigai_ts', []):
+        r = get(d['label'])
+        r['域外みなし販売量_TWh']   = d.get('total_twh')
+        r['域外みなし単価_円kWh']   = d.get('unit_price')
+        r['域外みなし_特高_TWh']    = d.get('tokko_twh')
+        r['域外みなし_高圧_TWh']    = d.get('ko_twh')
+        r['域外みなし_電灯_TWh']    = d.get('tei_d_twh')
 
     if not rows:
         return None
 
-    # label（年月）順にソート
-    def sort_key(lbl):
-        yr, mo = lbl.split('/')
-        return int(yr) * 100 + int(mo)
-    sorted_labels = sorted(rows.keys(), key=sort_key)
-
-    # 列順を安定させる: label を先頭に、以降は初出順
-    fieldnames = ['label']
-    seen = {'label'}
+    sorted_labels = sorted(rows.keys(), key=label_to_int)
+    fieldnames = ['年月', 'label']
+    seen = {'年月', 'label'}
     for lbl in sorted_labels:
         for k in rows[lbl].keys():
             if k not in seen:
@@ -721,16 +954,18 @@ def export_csv(data: dict, out_path: Path = None) -> Path:
 # HTML 生成
 # ─────────────────────────────────────────
 def generate_html(data: dict):
-    price_ts_json    = json.dumps(data['price_ts'],     ensure_ascii=False)
-    share_ts_json    = json.dumps(data['share_ts'],     ensure_ascii=False)
-    vol_ts_json      = json.dumps(data.get('vol_ts',         []), ensure_ascii=False)
-    vol_price_ts_json= json.dumps(data.get('vol_price_ts',   []), ensure_ascii=False)
-    regional_ts_json = json.dumps(data.get('regional_ts',    []), ensure_ascii=False)
-    regulated_ts_json= json.dumps(data.get('regulated_ts',   []), ensure_ascii=False)
-    contracts_ts_json= json.dumps(data.get('contracts_ts',   []), ensure_ascii=False)
-    switching_ts_json= json.dumps(data.get('switching_ts',   []), ensure_ascii=False)
-    latest_json      = json.dumps(data['latest'],   ensure_ascii=False)
-    meta_json        = json.dumps(data['meta'],      ensure_ascii=False)
+    price_ts_json          = json.dumps(data['price_ts'],                ensure_ascii=False)
+    share_ts_json          = json.dumps(data['share_ts'],                ensure_ascii=False)
+    vol_ts_json            = json.dumps(data.get('vol_ts',           []), ensure_ascii=False)
+    vol_price_ts_json      = json.dumps(data.get('vol_price_ts',     []), ensure_ascii=False)
+    regional_ts_json       = json.dumps(data.get('regional_ts',      []), ensure_ascii=False)
+    regulated_ts_json      = json.dumps(data.get('regulated_ts',     []), ensure_ascii=False)
+    contracts_ts_json      = json.dumps(data.get('contracts_ts',     []), ensure_ascii=False)
+    switching_ts_json      = json.dumps(data.get('switching_ts',     []), ensure_ascii=False)
+    contracts_count_ts_json= json.dumps(data.get('contracts_count_ts',[]), ensure_ascii=False)
+    ekigai_ts_json         = json.dumps(data.get('ekigai_ts',        []), ensure_ascii=False)
+    latest_json            = json.dumps(data['latest'],                  ensure_ascii=False)
+    meta_json              = json.dumps(data['meta'],                    ensure_ascii=False)
 
     html = f"""<!DOCTYPE html>
 <html lang="ja">
@@ -885,9 +1120,11 @@ tr:hover td{{background:rgba(255,255,255,.015)}}
   <button class="nb" onclick="showPage('price',this)">単価推移</button>
   <button class="nb" onclick="showPage('volume',this)">販売量・内訳</button>
   <button class="nb" onclick="showPage('share',this)">市場シェア</button>
+  <button class="nb" onclick="showPage('counts',this)">契約口数・家計</button>
   <button class="nb" onclick="showPage('regional',this)">地域別</button>
-  <button class="nb" onclick="showPage('regulated',this)">規制料金比率</button>
+  <button class="nb" onclick="showPage('regulated',this)">規制料金</button>
   <button class="nb" onclick="showPage('switching',this)">契約変更</button>
+  <button class="nb" onclick="showPage('ekigai',this)">域外みなし</button>
 </div>
 
 <!-- ═══════════ OVERVIEW ═══════════ -->
@@ -928,10 +1165,14 @@ tr:hover td{{background:rgba(255,255,255,.015)}}
             <div class="li"><div class="ld" style="background:var(--minashi)"></div>みなし</div>
             <div class="li"><div class="ld" style="background:var(--shin)"></div>新電力</div>
           </div>
-          <div class="range">
+          <div class="range" id="ov-price-range">
             <button class="rb" onclick="updateRange(24,this)">2年</button>
             <button class="rb" onclick="updateRange(48,this)">4年</button>
             <button class="rb active" onclick="updateRange(0,this)">全期間</button>
+          </div>
+          <div class="range" id="ov-ma-toggle">
+            <button class="rb active" onclick="setPriceMode('monthly',this)">月次</button>
+            <button class="rb" onclick="setPriceMode('ma12',this)">12M平均</button>
           </div>
         </div>
       </div>
@@ -1204,8 +1445,18 @@ tr:hover td{{background:rgba(255,255,255,.015)}}
   </div>
   <div class="gf card">
     <div class="card-hd">
-      <span class="ct">地域別 合計単価 推移</span><span class="badge bb">円/kWh</span>
-      <div class="legend" style="gap:6px;flex-wrap:wrap">
+      <span class="ct">地域別 単価推移（電圧別切替）</span>
+      <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+        <div class="range" id="reg-volt-range">
+          <button class="rb active" onclick="setRegVolt('total',this)">全電圧計</button>
+          <button class="rb" onclick="setRegVolt('tokko',this)">特高</button>
+          <button class="rb" onclick="setRegVolt('ko',this)">高圧</button>
+          <button class="rb" onclick="setRegVolt('tei_d',this)">電灯</button>
+          <button class="rb" onclick="setRegVolt('tei_e',this)">電力</button>
+        </div>
+        <span class="badge bb">円/kWh</span>
+      </div>
+      <div class="legend" style="gap:6px;flex-wrap:wrap;width:100%">
         <div class="li"><div class="ld" style="background:#7986cb"></div>北海道</div>
         <div class="li"><div class="ld" style="background:#4db6ac"></div>東北</div>
         <div class="li"><div class="ld" style="background:#4fc3f7"></div>東京</div>
@@ -1221,13 +1472,56 @@ tr:hover td{{background:rgba(255,255,255,.015)}}
     <svg id="reg-price-ts-svg" height="260" viewBox="0 0 900 260"></svg>
   </div>
   <div class="gf card">
-    <div class="card-hd"><span class="ct">地域別 詳細テーブル（最新月）</span><span class="badge bg">全エリア</span></div>
+    <div class="card-hd"><span class="ct">地域別 新電力シェア 推移</span><span class="badge bo">%（販売量ベース）</span></div>
+    <svg id="reg-share-ts-svg" height="240" viewBox="0 0 900 240"></svg>
+  </div>
+  <div class="gf card">
+    <div class="card-hd"><span class="ct">地域別 詳細テーブル（最新月・電圧別単価付き）</span><span class="badge bg">全エリア</span></div>
     <div class="tw"><table id="regional-table"></table></div>
   </div>
 </div>
 
 <!-- ═══════════ REGULATED ═══════════ -->
 <div class="page" id="regulated">
+  <div class="g3">
+    <div class="card">
+      <div class="card-hd"><span class="ct">経過措置（規制）電灯単価</span><span class="badge bv">全国・最新月</span></div>
+      <div class="kv cy" id="reg-kpi-rp">--<span class="ku">円/kWh</span></div>
+      <div class="kl" id="reg-kpi-rcnt">経過措置 電灯契約口数: --</div>
+    </div>
+    <div class="card">
+      <div class="card-hd"><span class="ct">みなし自由 電灯単価</span><span class="badge bg">全国・最新月</span></div>
+      <div class="kv cg" id="reg-kpi-fp">--<span class="ku">円/kWh</span></div>
+      <div class="kl" id="reg-kpi-fdiff">規制比: --</div>
+    </div>
+    <div class="card">
+      <div class="card-hd"><span class="ct">新電力 電灯単価</span><span class="badge bo">全国・最新月</span></div>
+      <div class="kv cs" id="reg-kpi-sp">--<span class="ku">円/kWh</span></div>
+      <div class="kl" id="reg-kpi-sdiff">規制比: --</div>
+    </div>
+  </div>
+  <div class="gf card">
+    <div class="card-hd">
+      <span class="ct">低圧電灯 単価比較推移 — 経過措置（規制）vs みなし自由 vs 新電力</span>
+      <div class="legend" style="margin-bottom:0">
+        <div class="li"><div class="ld" style="background:var(--yellow)"></div>経過措置（規制）</div>
+        <div class="li"><div class="ld" style="background:var(--green)"></div>みなし自由</div>
+        <div class="li"><div class="ld" style="background:var(--shin)"></div>新電力</div>
+      </div>
+    </div>
+    <svg id="reg-price-compare-svg" height="220" viewBox="0 0 900 220"></svg>
+    <div class="note">※ 経過措置単価は「規制料金」シートの全国販売額÷全国販売電力量。みなし自由単価はみなし電灯合計から経過措置分を差し引いた推計値（2023年6月の規制値上げ前後の逆転現象などを比較可能）。</div>
+  </div>
+  <div class="gf card">
+    <div class="card-hd">
+      <span class="ct">全国 自由料金比率の経年推移</span>
+      <div class="legend" style="margin-bottom:0">
+        <div class="li"><div class="ld" style="background:var(--green)"></div>電灯</div>
+        <div class="li"><div class="ld" style="background:var(--accent3)"></div>電力</div>
+      </div>
+    </div>
+    <svg id="reg-ts-svg" height="190" viewBox="0 0 900 190"></svg>
+  </div>
   <div class="gf card">
     <div class="card-hd"><span class="ct">みなし小売 低圧 — 自由料金 vs 経過措置料金 比率（最新月）</span><span class="badge bg">地域別</span></div>
     <div class="legend" style="margin-top:4px">
@@ -1254,24 +1548,29 @@ tr:hover td{{background:rgba(255,255,255,.015)}}
 
 <!-- ═══════════ SWITCHING ═══════════ -->
 <div class="page" id="switching">
+  <div class="gf card" style="padding:10px 14px;border-color:rgba(255,215,64,.3);background:rgba(255,215,64,.05)">
+    <div style="font-size:11px;color:var(--text2)">
+      <strong style="color:var(--yellow)">定義注記:</strong> 「契約変更」シートの集計区分は <strong>域内みなし（旧供給区域のみなし小売）</strong> vs <strong>その他小売（新電力＋域外みなし）</strong> です。販売電力量・販売額シートの「みなし／新電力」とは域外みなしの帰属が異なります。
+    </div>
+  </div>
   <div class="g4">
     <div class="card">
-      <div class="card-hd"><span class="ct">みなし 新規</span><span class="badge bb">件/月</span></div>
+      <div class="card-hd"><span class="ct">域内みなし 新規</span><span class="badge bb">件/月</span></div>
       <div class="kv cm" id="sw-mn">--</div>
       <div class="kl">再点＋新設</div>
     </div>
     <div class="card">
-      <div class="card-hd"><span class="ct">みなし 解約</span><span class="badge bo">件/月</span></div>
+      <div class="card-hd"><span class="ct">域内みなし 解約</span><span class="badge bo">件/月</span></div>
       <div class="kv" id="sw-mc" style="color:var(--red)">--</div>
       <div class="kl">廃止＋撤去</div>
     </div>
     <div class="card">
-      <div class="card-hd"><span class="ct">新電力 新規</span><span class="badge bg">件/月</span></div>
+      <div class="card-hd"><span class="ct">その他小売 新規</span><span class="badge bg">件/月</span></div>
       <div class="kv cs" id="sw-sn">--</div>
-      <div class="kl">再点＋新設</div>
+      <div class="kl">再点＋新設（新電力＋域外みなし）</div>
     </div>
     <div class="card">
-      <div class="card-hd"><span class="ct">新電力 解約</span><span class="badge bo">件/月</span></div>
+      <div class="card-hd"><span class="ct">その他小売 解約</span><span class="badge bo">件/月</span></div>
       <div class="kv" id="sw-sc" style="color:var(--red)">--</div>
       <div class="kl">廃止＋撤去</div>
     </div>
@@ -1281,36 +1580,36 @@ tr:hover td{{background:rgba(255,255,255,.015)}}
       <div class="card-hd"><span class="ct">スイッチング フロー（最新月）</span><span class="badge bb">件</span></div>
       <div style="margin-top:8px">
         <div class="sw-row">
-          <div class="sw-from" style="background:rgba(79,195,247,.1);color:var(--minashi)">みなし</div>
+          <div class="sw-from" style="background:rgba(79,195,247,.1);color:var(--minashi)">域内みなし</div>
           <div class="sw-arrow">→</div>
-          <div class="sw-to" style="background:rgba(255,138,101,.1);color:var(--shin)">新電力</div>
+          <div class="sw-to" style="background:rgba(255,138,101,.1);color:var(--shin)">その他小売</div>
           <div class="sw-n cs" id="sw-m2s">--</div>
         </div>
         <div class="sw-row">
-          <div class="sw-from" style="background:rgba(255,138,101,.1);color:var(--shin)">新電力</div>
+          <div class="sw-from" style="background:rgba(255,138,101,.1);color:var(--shin)">その他小売</div>
           <div class="sw-arrow">→</div>
-          <div class="sw-to" style="background:rgba(79,195,247,.1);color:var(--minashi)">みなし</div>
+          <div class="sw-to" style="background:rgba(79,195,247,.1);color:var(--minashi)">域内みなし</div>
           <div class="sw-n cm" id="sw-s2m">--</div>
         </div>
         <div class="sw-row">
-          <div class="sw-from" style="background:rgba(255,138,101,.1);color:var(--shin)">新電力</div>
+          <div class="sw-from" style="background:rgba(255,138,101,.1);color:var(--shin)">その他小売</div>
           <div class="sw-arrow">→</div>
-          <div class="sw-to" style="background:rgba(255,138,101,.1);color:var(--shin)">新電力</div>
+          <div class="sw-to" style="background:rgba(255,138,101,.1);color:var(--shin)">その他小売</div>
           <div class="sw-n" style="color:var(--text2)" id="sw-s2s">--</div>
         </div>
       </div>
       <div class="div"></div>
-      <div style="font-size:11px;color:var(--text2)">純スイッチング（みなし→新電力 マイナス 新電力→みなし）</div>
+      <div style="font-size:11px;color:var(--text2)">純スイッチング（域内みなし→その他小売 マイナス 逆流）</div>
       <div style="font-family:var(--mono);font-size:20px;margin-top:4px;color:var(--shin)" id="sw-net">--</div>
     </div>
     <div class="card">
-      <div class="card-hd"><span class="ct">地域別 スイッチング（みなし→新電力）</span><span class="badge bg">件</span></div>
+      <div class="card-hd"><span class="ct">スイッチング内訳（最新月）</span><span class="badge bg">件</span></div>
       <svg id="sw-regional-svg" height="240" viewBox="0 0 380 240"></svg>
     </div>
   </div>
   <div class="g2" style="margin-top:12px">
     <div class="card">
-      <div class="card-hd"><span class="ct">みなし 新規・解約の経年推移</span><span class="badge bb">件/月</span></div>
+      <div class="card-hd"><span class="ct">域内みなし 新規・解約の経年推移</span><span class="badge bb">件/月</span></div>
       <svg id="sw-minashi-ts-svg" width="100%" height="200" viewBox="0 0 420 200"></svg>
       <div style="display:flex;gap:16px;margin-top:4px;font-size:11px">
         <span style="color:var(--minashi)">── 新規</span>
@@ -1318,7 +1617,7 @@ tr:hover td{{background:rgba(255,255,255,.015)}}
       </div>
     </div>
     <div class="card">
-      <div class="card-hd"><span class="ct">新電力 新規・解約の経年推移</span><span class="badge bg">件/月</span></div>
+      <div class="card-hd"><span class="ct">その他小売 新規・解約の経年推移</span><span class="badge bg">件/月</span></div>
       <svg id="sw-shin-ts-svg" width="100%" height="200" viewBox="0 0 420 200"></svg>
       <div style="display:flex;gap:16px;margin-top:4px;font-size:11px">
         <span style="color:var(--shin)">── 新規</span>
@@ -1331,11 +1630,137 @@ tr:hover td{{background:rgba(255,255,255,.015)}}
       <div class="card-hd"><span class="ct">スイッチング件数の経年推移</span><span class="badge bo">件/月</span></div>
       <svg id="sw-ts-svg" width="100%" height="200" viewBox="0 0 900 200"></svg>
       <div style="display:flex;gap:16px;margin-top:4px;font-size:11px">
-        <span style="color:#ff6535">── みなし→新電力</span>
-        <span style="color:var(--minashi)">── 新電力→みなし</span>
+        <span style="color:#ff6535">── 域内みなし→その他小売</span>
+        <span style="color:var(--minashi)">── その他小売→域内みなし</span>
         <span style="color:#ff8a65">── 純スイッチング</span>
       </div>
     </div>
+  </div>
+  <div class="g2" style="margin-top:12px">
+    <div class="card">
+      <div class="card-hd"><span class="ct">一般送配電事業者（最終保障供給等）新規・解約推移</span><span class="badge bv">件/月</span></div>
+      <svg id="sw-dso-ts-svg" width="100%" height="200" viewBox="0 0 420 200"></svg>
+      <div style="display:flex;gap:16px;margin-top:4px;font-size:11px">
+        <span style="color:var(--yellow)">── 新規（再点＋新設）</span>
+        <span style="color:var(--red)">── 解約（廃止＋撤去）</span>
+      </div>
+    </div>
+    <div class="card">
+      <div class="card-hd"><span class="ct">みなし社内変更（規制料金⇔自由料金）推移</span><span class="badge bg">件/月</span></div>
+      <svg id="sw-internal-ts-svg" width="100%" height="200" viewBox="0 0 420 200"></svg>
+      <div style="display:flex;gap:16px;margin-top:4px;font-size:11px">
+        <span style="color:var(--green)">── 特定小売（規制）→ 自由料金</span>
+        <span style="color:var(--yellow)">── 自由料金 → 特定小売（規制）</span>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- ═══════════ CONTRACT COUNTS & HOUSEHOLD ═══════════ -->
+<div class="page" id="counts">
+  <div class="g4">
+    <div class="card">
+      <div class="card-hd"><span class="ct">みなし 契約口数</span><span class="badge bb">全国・最新月</span></div>
+      <div class="kv cm" id="cnt-kpi-m">--<span class="ku">万口</span></div>
+      <div class="kl" id="cnt-kpi-m-sub">電灯: --万口</div>
+    </div>
+    <div class="card">
+      <div class="card-hd"><span class="ct">新電力 契約口数</span><span class="badge bo">全国・最新月</span></div>
+      <div class="kv cs" id="cnt-kpi-s">--<span class="ku">万口</span></div>
+      <div class="kl" id="cnt-kpi-s-sub">電灯: --万口</div>
+    </div>
+    <div class="card">
+      <div class="card-hd"><span class="ct">新電力シェア（口数比）</span><span class="badge bg">vs 販売量比</span></div>
+      <div class="kv cs" id="cnt-kpi-share">--<span class="ku">%</span></div>
+      <div class="kl" id="cnt-kpi-share-sub">販売量シェア: --%</div>
+    </div>
+    <div class="card">
+      <div class="card-hd"><span class="ct">電灯 1契約あたり月額売上</span><span class="badge bv">最新月</span></div>
+      <div class="kv ca" id="cnt-kpi-yen">--<span class="ku">円/口</span></div>
+      <div class="kl" id="cnt-kpi-yen-sub">新電力: --円/口</div>
+    </div>
+  </div>
+  <div class="gf card">
+    <div class="card-hd">
+      <span class="ct">新電力シェア推移比較 — 契約口数ベース vs 販売電力量ベース</span>
+      <div class="legend" style="margin-bottom:0">
+        <div class="li"><div class="ld" style="background:var(--accent)"></div>契約口数シェア（%）</div>
+        <div class="li"><div class="ld" style="background:var(--shin)"></div>販売量シェア（%）</div>
+      </div>
+    </div>
+    <svg id="cnt-share-ts-svg" height="220" viewBox="0 0 900 220"></svg>
+  </div>
+  <div class="g2">
+    <div class="card">
+      <div class="card-hd">
+        <span class="ct">低圧電灯 1契約あたり月間使用量（kWh/口）</span>
+        <div class="legend" style="margin-bottom:0">
+          <div class="li"><div class="ld" style="background:var(--minashi)"></div>みなし</div>
+          <div class="li"><div class="ld" style="background:var(--shin)"></div>新電力</div>
+        </div>
+      </div>
+      <svg id="cnt-kwh-ts-svg" height="210" viewBox="0 0 420 210"></svg>
+    </div>
+    <div class="card">
+      <div class="card-hd">
+        <span class="ct">低圧電灯 1契約あたり月額売上（円/口）</span>
+        <div class="legend" style="margin-bottom:0">
+          <div class="li"><div class="ld" style="background:var(--minashi)"></div>みなし</div>
+          <div class="li"><div class="ld" style="background:var(--shin)"></div>新電力</div>
+        </div>
+      </div>
+      <svg id="cnt-yen-ts-svg" height="210" viewBox="0 0 420 210"></svg>
+    </div>
+  </div>
+</div>
+
+<!-- ═══════════ EKIGAI MINASHI ═══════════ -->
+<div class="page" id="ekigai">
+  <div class="gf card" style="padding:10px 14px;border-color:rgba(0,200,240,.3);background:rgba(0,200,240,.05)">
+    <div style="font-size:11px;color:var(--text2)">
+      <strong style="color:var(--accent)">域外みなし小売（2026年1月度〜公表開始）:</strong> 旧供給区域外へ越境参入した他エリアのみなし小売電気事業者の実績（出資関連会社は含まず）。
+    </div>
+  </div>
+  <div class="g4">
+    <div class="card">
+      <div class="card-hd"><span class="ct">域外みなし 販売量計</span><span class="badge bb">全国・最新月</span></div>
+      <div class="kv ca" id="ek-kpi-vol">--<span class="ku">TWh</span></div>
+      <div class="kl" id="ek-kpi-vol-sub">全国計比: --%</div>
+    </div>
+    <div class="card">
+      <div class="card-hd"><span class="ct">域外みなし 平均単価</span><span class="badge bo">全国・最新月</span></div>
+      <div class="kv cs" id="ek-kpi-price">--<span class="ku">円/kWh</span></div>
+      <div class="kl" id="ek-kpi-price-sub">みなし全体比: --</div>
+    </div>
+    <div class="card">
+      <div class="card-hd"><span class="ct">東京エリア 域外シェア</span><span class="badge bg">最新月</span></div>
+      <div class="kv cg" id="ek-kpi-tokyo">--<span class="ku">%</span></div>
+      <div class="kl" id="ek-kpi-tokyo-sub">東京域外販売量: -- TWh</div>
+    </div>
+    <div class="card">
+      <div class="card-hd"><span class="ct">特高＋高圧 構成比</span><span class="badge bv">最新月</span></div>
+      <div class="kv cv" id="ek-kpi-hv">--<span class="ku">%</span></div>
+      <div class="kl" id="ek-kpi-hv-sub">大口向け越境販売の割合</div>
+    </div>
+  </div>
+  <div class="g2">
+    <div class="card">
+      <div class="card-hd"><span class="ct">エリア別 域外みなしシェア（最新月）</span><span class="badge bb">%（エリア全体比）</span></div>
+      <svg id="ek-area-bar-svg" height="280" viewBox="0 0 400 280"></svg>
+    </div>
+    <div class="card">
+      <div class="card-hd"><span class="ct">域外みなし 販売量・単価の月次推移</span><span class="badge bo">2026年1月〜</span></div>
+      <svg id="ek-ts-svg" height="280" viewBox="0 0 400 280"></svg>
+      <div style="display:flex;gap:16px;margin-top:4px;font-size:11px">
+        <span style="color:var(--accent)">── 平均単価（円/kWh）</span>
+        <span style="color:var(--green)">── 特別高圧単価</span>
+        <span style="color:var(--shin)">── 高圧単価</span>
+      </div>
+    </div>
+  </div>
+  <div class="gf card">
+    <div class="card-hd"><span class="ct">エリア別 域外みなし詳細（最新月）</span><span class="badge bg">全10エリア</span></div>
+    <div class="tw"><table id="ek-area-table"></table></div>
   </div>
 </div>
 <!-- TOOLTIP -->
@@ -1348,16 +1773,18 @@ tr:hover td{{background:rgba(255,255,255,.015)}}
 
 <script>
 // ═══════ DATA (generated by update_dashboard.py) ═══════
-const PRICE_TS     = {price_ts_json};
-const SHARE_TS     = {share_ts_json};
-const VOL_TS       = {vol_ts_json};
-const VOL_PRICE_TS = {vol_price_ts_json};
-const REGIONAL_TS  = {regional_ts_json};
-const REGULATED_TS = {regulated_ts_json};
-const CONTRACTS_TS = {contracts_ts_json};
-const SWITCHING_TS = {switching_ts_json};
-const LATEST       = {latest_json};
-const META         = {meta_json};
+const PRICE_TS           = {price_ts_json};
+const SHARE_TS           = {share_ts_json};
+const VOL_TS             = {vol_ts_json};
+const VOL_PRICE_TS       = {vol_price_ts_json};
+const REGIONAL_TS        = {regional_ts_json};
+const REGULATED_TS       = {regulated_ts_json};
+const CONTRACTS_TS       = {contracts_ts_json};
+const SWITCHING_TS       = {switching_ts_json};
+const CONTRACTS_COUNT_TS = {contracts_count_ts_json};
+const EKIGAI_TS          = {ekigai_ts_json};
+const LATEST             = {latest_json};
+const META               = {meta_json};
 
 // ═══════ SVG HELPERS ═══════
 function svgEl(tag, a={{}}){{
@@ -1583,25 +2010,44 @@ function initKPIs(){{
   document.getElementById('tag-period').textContent='最新データ: '+META.last_updated;
   // 「最新月」ラベルを「最新月（YYYY年M月）」に書き換え
   document.querySelectorAll('.ct, .card-title, .tab-section-title').forEach(el => {{
-    if(el.textContent.includes('最新月')) {{
+    if(el.textContent.includes('最新月') && !el.textContent.includes('最新月（')) {{
       el.textContent = el.textContent.replace('最新月', '最新月（'+latestMonthStr+'）');
     }}
   }});
   const L=LATEST;
   const fmt=v=>v.toFixed(2);
+  const sgn=(v,d=2)=>(v>=0?'+':'')+v.toFixed(d);
   document.getElementById('kpi-m').innerHTML=`${{fmt(L.minashi)}}<span class="ku">円/kWh</span>`;
   document.getElementById('kpi-s').innerHTML=`${{fmt(L.shin)}}<span class="ku">円/kWh</span>`;
   document.getElementById('kpi-share').innerHTML=`${{L.shin_pct}}<span class="ku">%</span>`;
-  document.getElementById('kpi-diff').innerHTML=`+${{fmt(L.diff)}}<span class="ku">円/kWh</span>`;
+  document.getElementById('kpi-diff').innerHTML=`${{sgn(L.diff)}}<span class="ku">円/kWh</span>`;
   document.getElementById('kpi-diff').style.color=L.diff>=0?'var(--accent2)':'var(--green)';
-  document.getElementById('kpi-m-sub').textContent=`前年同月 → 最新値`;
-  document.getElementById('kpi-s-sub').textContent=`差 +${{fmt(L.diff)}} 円/kWh`;
-  document.getElementById('kpi-share-sub').textContent=`みなし ${{L.minashi_pct}}%`;
+
+  // 前年同月比 (YoY)
+  const pPrev = PRICE_TS.length >= 13 ? PRICE_TS[PRICE_TS.length - 13] : null;
+  const sPrev = SHARE_TS.length >= 13 ? SHARE_TS[SHARE_TS.length - 13] : null;
+  if(pPrev){{
+    const dm = L.minashi - pPrev.minashi, pm = dm / pPrev.minashi * 100;
+    const ds = L.shin - pPrev.shin, ps = ds / pPrev.shin * 100;
+    const dd = L.diff - pPrev.diff;
+    document.getElementById('kpi-m-sub').textContent=`前年同月(${{pPrev.label}})比 ${{sgn(dm)}}円 (${{sgn(pm,1)}}%)`;
+    document.getElementById('kpi-s-sub').textContent=`前年同月(${{pPrev.label}})比 ${{sgn(ds)}}円 (${{sgn(ps,1)}}%)`;
+    document.getElementById('kpi-diff-sub').textContent=`前年同月比 ${{sgn(dd)}}円/kWh`;
+  }} else {{
+    document.getElementById('kpi-m-sub').textContent=`みなし最新値`;
+    document.getElementById('kpi-s-sub').textContent=`差 ${{sgn(L.diff)}} 円/kWh`;
+  }}
+  if(sPrev){{
+    const dsh = L.shin_pct - sPrev.shin_pct;
+    document.getElementById('kpi-share-sub').textContent=`前年同月比 ${{sgn(dsh,1)}}pt / みなし ${{L.minashi_pct}}%`;
+  }} else {{
+    document.getElementById('kpi-share-sub').textContent=`みなし ${{L.minashi_pct}}%`;
+  }}
   // OV
   document.getElementById('ov-m-pct').textContent=L.minashi_pct;
   document.getElementById('ov-s-pct').textContent=L.shin_pct;
-  document.getElementById('ov-m-mwh').textContent=L.minashi_mwh+' M MWh';
-  document.getElementById('ov-s-mwh').textContent=L.shin_mwh+' M MWh';
+  document.getElementById('ov-m-mwh').textContent=L.minashi_mwh+' TWh';
+  document.getElementById('ov-s-mwh').textContent=L.shin_mwh+' TWh';
   document.getElementById('ov-share-fill').style.width=L.minashi_pct+'%';
   document.getElementById('ov-sw').textContent=(L.switching.minashi_to_shin).toLocaleString();
   // REG (全国 index=10)
@@ -1617,8 +2063,8 @@ function initKPIs(){{
   // SHARE page
   document.getElementById('sh-m-pct').innerHTML=`${{L.minashi_pct}}<span class="ku">%</span>`;
   document.getElementById('sh-s-pct').innerHTML=`${{L.shin_pct}}<span class="ku">%</span>`;
-  document.getElementById('sh-m-total').innerHTML=`${{L.minashi_mwh}}<span class="ku"> M</span>`;
-  document.getElementById('sh-s-total').innerHTML=`${{L.shin_mwh}}<span class="ku"> M</span>`;
+  document.getElementById('sh-m-total').innerHTML=`${{L.minashi_mwh}}<span class="ku"> TWh</span>`;
+  document.getElementById('sh-s-total').innerHTML=`${{L.shin_mwh}}<span class="ku"> TWh</span>`;
   // SWITCHING
   const con=L.contracts,sw=L.switching;
   document.getElementById('sw-mn').textContent=con.minashi_new.toLocaleString();
@@ -1628,14 +2074,29 @@ function initKPIs(){{
   document.getElementById('sw-m2s').textContent=sw.minashi_to_shin.toLocaleString();
   document.getElementById('sw-s2m').textContent=sw.shin_to_minashi.toLocaleString();
   document.getElementById('sw-s2s').textContent=sw.shin_to_shin.toLocaleString();
-  document.getElementById('sw-net').textContent='+'+(sw.minashi_to_shin-sw.shin_to_minashi).toLocaleString()+' 件（純流出）';
+  const netSw = sw.minashi_to_shin - sw.shin_to_minashi;
+  document.getElementById('sw-net').textContent=(netSw>=0?'+':'')+netSw.toLocaleString()+' 件（'+(netSw>=0?'純流出':'純流入')+'）';
 }}
 
 // ═══════ RENDER ALL ═══════
-let currentPriceRange=0, currentFullRange=0;
+let currentPriceRange=0, currentFullRange=0, currentPriceMode='monthly', currentRegVolt='total';
+
+function getPriceSeries(range){{
+  let base = PRICE_TS;
+  if(currentPriceMode==='ma12' && PRICE_TS.length>=12){{
+    base = PRICE_TS.map((d,i)=>{{
+      if(i<11)return null;
+      const win = PRICE_TS.slice(i-11, i+1);
+      const m = win.reduce((s,x)=>s+x.minashi,0)/12;
+      const sh = win.reduce((s,x)=>s+x.shin,0)/12;
+      return {{label:d.label, minashi:+m.toFixed(3), shin:+sh.toFixed(3), diff:+(sh-m).toFixed(3)}};
+    }}).filter(Boolean);
+  }}
+  return range>0 ? base.slice(-range) : base;
+}}
 
 function renderAllCharts(){{
-  const data=currentPriceRange>0?PRICE_TS.slice(-currentPriceRange):PRICE_TS;
+  const data=getPriceSeries(currentPriceRange);
   const fullData=currentFullRange>0?PRICE_TS.slice(-currentFullRange):PRICE_TS;
   drawLineChart('price-main-svg',data,640,210);
   drawLineChart('price-full-svg',fullData,900,280);
@@ -1643,9 +2104,11 @@ function renderAllCharts(){{
   buildRecentTable();
   renderVolume();
   renderShare();
+  renderCounts();
   renderRegional();
   renderRegulated();
   renderSwitching();
+  renderEkigai();
   renderOverviewCharts();
 }}
 
@@ -1920,45 +2383,92 @@ function renderRegional(){{
   t.innerHTML=`<thead><tr>
     <th>エリア</th>
     <th style="text-align:right">合計単価</th>
-    <th style="text-align:right">みなし MWh</th>
-    <th style="text-align:right">新電力 MWh</th>
-    <th style="text-align:right">新電力比率</th>
+    <th style="text-align:right">特高</th>
+    <th style="text-align:right">高圧</th>
+    <th style="text-align:right">電灯</th>
+    <th style="text-align:right">電力</th>
+    <th style="text-align:right">みなし TWh</th>
+    <th style="text-align:right">新電力 TWh</th>
+    <th style="text-align:right">新電力シェア</th>
     <th>バー</th>
   </tr></thead>`;
   const tb=document.createElement('tbody');
   L.regional.forEach(d=>{{
-    const sr=d.shin_mwh/(d.minashi_mwh+d.shin_mwh)*100;
+    const sr=(d.shin_pct!=null)?d.shin_pct:(d.shin_mwh/(d.minashi_mwh+d.shin_mwh)*100);
+    const fv=x=>(x!=null&&x>0)?x.toFixed(2):'-';
     const tr=document.createElement('tr');
     tr.innerHTML=`
       <td style="font-weight:500">${{d.area}}</td>
-      <td class="tn ca" style="font-size:14px">${{d.total.toFixed(2)}}</td>
-      <td class="tn cm">${{d.minashi_mwh.toFixed(2)}}M</td>
-      <td class="tn cs">${{d.shin_mwh.toFixed(2)}}M</td>
+      <td class="tn ca" style="font-size:13px">${{d.total.toFixed(2)}}</td>
+      <td class="tn" style="color:var(--text2)">${{fv(d.tokko)}}</td>
+      <td class="tn" style="color:var(--text2)">${{fv(d.ko)}}</td>
+      <td class="tn" style="color:var(--text2)">${{fv(d.tei_d)}}</td>
+      <td class="tn" style="color:var(--text2)">${{fv(d.tei_e)}}</td>
+      <td class="tn cm">${{d.minashi_mwh.toFixed(2)}}</td>
+      <td class="tn cs">${{d.shin_mwh.toFixed(2)}}</td>
       <td class="tn cs">${{sr.toFixed(1)}}%</td>
       <td><div class="mini-b"><div class="mini-bf" style="width:${{d.total/mx*100}}%;background:var(--accent)"></div></div></td>`;
     tb.appendChild(tr);
   }});
   t.appendChild(tb);
-  // ── 地域別 合計単価 推移 ──
+  // ── 地域別 単価推移（電圧別切替） & 地域別 新電力シェア推移 ──
   if(REGIONAL_TS.length>=2){{
     const areaColors=['#7986cb','#4db6ac','#4fc3f7','#ffb74d','#80cbc4','#ce93d8','#90a4ae','#a5d6a7','#ff8a65','#f06292'];
     const AREA_NAMES=['北海道','東北','東京','中部','北陸','関西','中国','四国','九州','沖縄'];
     const regPriceTs=REGIONAL_TS.map(snap=>{{
       const row={{label:snap.label}};
       snap.areas.forEach((a,i)=>{{
-        row['a'+i]=a.total||0;
+        const val = a[currentRegVolt];
+        row['a'+i]=(val!=null && val>0)?val:0;
       }});
       return row;
     }}).filter(d=>d.a0>0);
     drawMultiLine('reg-price-ts-svg',regPriceTs,
       AREA_NAMES.map((nm,i)=>{{return{{key:'a'+i,color:areaColors[i],label:nm}};}})
       ,900,260);
+    const regShareTs=REGIONAL_TS.map(snap=>{{
+      const row={{label:snap.label}};
+      snap.areas.forEach((a,i)=>{{
+        const sr=(a.shin_pct!=null)?a.shin_pct:(a.minashi_mwh+a.shin_mwh>0?a.shin_mwh/(a.minashi_mwh+a.shin_mwh)*100:0);
+        row['a'+i]=+sr.toFixed(1);
+      }});
+      return row;
+    }});
+    drawMultiLine('reg-share-ts-svg',regShareTs,
+      AREA_NAMES.map((nm,i)=>{{return{{key:'a'+i,color:areaColors[i],label:nm}};}})
+      ,900,240);
   }}
 }}
 
 function renderRegulated(){{
   const L=LATEST;
   const reg=L.regulated;
+  // KPI cards: 経過措置 vs みなし自由 vs 新電力 電灯単価
+  const rp=reg.reg_price_d, fp=reg.free_price_d, sp=L.price_breakdown&&L.price_breakdown.shin?L.price_breakdown.shin.tei_d:null;
+  const elRp=document.getElementById('reg-kpi-rp');
+  if(elRp){{
+    elRp.innerHTML=(rp!=null?rp.toFixed(2):'--')+'<span class="ku">円/kWh</span>';
+    document.getElementById('reg-kpi-rcnt').textContent='経過措置 電灯契約口数: '+(reg.reg_count_d?(reg.reg_count_d/1e4).toFixed(1)+'万口':'--');
+    document.getElementById('reg-kpi-fp').innerHTML=(fp!=null?fp.toFixed(2):'--')+'<span class="ku">円/kWh</span>';
+    document.getElementById('reg-kpi-fdiff').textContent=(rp!=null&&fp!=null)?('規制比 '+((fp-rp)>=0?'+':'')+(fp-rp).toFixed(2)+' 円/kWh'):'--';
+    document.getElementById('reg-kpi-sp').innerHTML=(sp!=null?sp.toFixed(2):'--')+'<span class="ku">円/kWh</span>';
+    document.getElementById('reg-kpi-sdiff').textContent=(rp!=null&&sp!=null)?('規制比 '+((sp-rp)>=0?'+':'')+(sp-rp).toFixed(2)+' 円/kWh'):'--';
+  }}
+  // ── 経過措置 vs みなし自由 vs 新電力 電灯単価比較 ──
+  if(REGULATED_TS.length>=2){{
+    const vpMap=new Map((VOL_PRICE_TS||[]).map(d=>[d.label,d]));
+    const cmpTs=REGULATED_TS.map(d=>{{
+      const vp=vpMap.get(d.label)||{{}};
+      return {{label:d.label, reg:d.reg_price_d, free:d.free_price_d, shin:vp.s_tei_d||null}};
+    }}).filter(d=>d.reg!=null && d.free!=null);
+    if(cmpTs.length>=2){{
+      drawMultiLine('reg-price-compare-svg',cmpTs,
+        [{{key:'reg',color:'#ffd740',label:'経過措置（規制）'}},
+         {{key:'free',color:'#00e676',label:'みなし自由'}},
+         {{key:'shin',color:'#ff8a65',label:'新電力'}}],
+        900,220);
+    }}
+  }}
   function buildGrid(gridId,ratios){{
     const g=document.getElementById(gridId);
     if(!g)return;
@@ -1989,7 +2499,6 @@ function renderRegulated(){{
     const fr=reg.free_ratio_d[idx];
     const rr=1-fr;
     const x=pl+gap*i+gap*.2;
-    // stacked bar
     const fh=h*fr,rh=h*rr;
     svg.appendChild(svgEl('rect',{{x,y:pt+rh,width:bw,height:fh,fill:'rgba(0,230,118,.7)',rx:'0 0 2 2'}}));
     svg.appendChild(svgEl('rect',{{x,y:pt,width:bw,height:rh,fill:'rgba(255,215,64,.5)',rx:'2 2 0 0'}}));
@@ -2009,10 +2518,7 @@ function renderRegulated(){{
     drawMultiLine('reg-ts-svg',
       REGULATED_TS.map(d=>{{return{{label:d.label,d:d.free_d!=null?d.free_d*100:null,e:d.free_e!=null?d.free_e*100:null}};}}).filter(d=>d.d!=null),
       [{{key:'d',color:'#00e676',label:'電灯'}},{{key:'e',color:'#7c6af5',label:'電力'}}],
-      900,180);
-  }} else {{
-    const el=document.getElementById('reg-ts-svg');
-    if(el){{el.innerHTML='';const t=svgEl('text',{{x:450,y:90,fill:'#3d5470','font-size':'12','text-anchor':'middle'}});t.textContent='データが2件以上になると表示されます';el.appendChild(t);}}
+      900,190);
   }}
 }}
 
@@ -2020,23 +2526,23 @@ function renderSwitching(){{
   const L=LATEST;
   const sw=L.switching;
   drawHBar('sw-regional-svg',[
-    {{label:'みなし→新電力',val:sw.minashi_to_shin}},
-    {{label:'新電力→みなし',val:sw.shin_to_minashi}},
-    {{label:'新電力→新電力',val:sw.shin_to_shin}},
+    {{label:'域内みなし→その他',val:sw.minashi_to_shin}},
+    {{label:'その他→域内みなし',val:sw.shin_to_minashi}},
+    {{label:'その他→その他',val:sw.shin_to_shin}},
   ],380,240,'#ff8a65');
-  // ── スイッチング経年推移 ──
   if(SWITCHING_TS.length>=2){{
     drawMultiLine('sw-ts-svg',
       SWITCHING_TS,
-      [{{key:'net',color:'#ff8a65',label:'純流出（みなし→新電力）'}},
-       {{key:'minashi_to_shin',color:'#ff6535',label:'みなし→新電力'}},
-       {{key:'shin_to_minashi',color:'#4fc3f7',label:'新電力→みなし'}}],
+      [{{key:'net',color:'#ff8a65',label:'純流出'}},
+       {{key:'minashi_to_shin',color:'#ff6535',label:'域内みなし→その他'}},
+       {{key:'shin_to_minashi',color:'#4fc3f7',label:'その他→域内みなし'}}],
       900,200);
-  }} else {{
-    const el=document.getElementById('sw-ts-svg');
-    if(el){{el.innerHTML='';const t=svgEl('text',{{x:450,y:100,fill:'#3d5470','font-size':'12','text-anchor':'middle'}});t.textContent='データが2件以上になると表示されます';el.appendChild(t);}}
+    drawMultiLine('sw-internal-ts-svg',
+      SWITCHING_TS,
+      [{{key:'internal_reg_to_free',color:'#00e676',label:'規制→自由'}},
+       {{key:'internal_free_to_reg',color:'#ffd740',label:'自由→規制'}}],
+      420,200);
   }}
-  // ── 新規・解約経年推移 ──
   if(CONTRACTS_TS.length>=2){{
     drawMultiLine('sw-minashi-ts-svg',CONTRACTS_TS,
       [{{key:'minashi_new',color:'#4fc3f7',label:'新規'}},
@@ -2046,11 +2552,98 @@ function renderSwitching(){{
       [{{key:'shin_new',color:'#ff8a65',label:'新規'}},
        {{key:'shin_cancel',color:'#ff4444',label:'解約'}}],
       420,200);
-  }} else {{
-    ['sw-minashi-ts-svg','sw-shin-ts-svg'].forEach(id=>{{
-      const el=document.getElementById(id);
-      if(el){{el.innerHTML='';const t=svgEl('text',{{x:210,y:100,fill:'#3d5470','font-size':'12','text-anchor':'middle'}});t.textContent='データが2件以上になると表示されます';el.appendChild(t);}}
-    }});
+    drawMultiLine('sw-dso-ts-svg',CONTRACTS_TS,
+      [{{key:'dso_new',color:'#ffd740',label:'新規'}},
+       {{key:'dso_cancel',color:'#ff4444',label:'解約'}}],
+      420,200);
+  }}
+}}
+
+function renderCounts(){{
+  const cc=LATEST.contract_counts;
+  const elM=document.getElementById('cnt-kpi-m');
+  if(elM && cc){{
+    elM.innerHTML=(cc.m_total/1e4).toFixed(0)+'<span class="ku">万口</span>';
+    document.getElementById('cnt-kpi-m-sub').textContent='電灯: '+(cc.m_tei_d/1e4).toFixed(0)+'万口 / 高圧: '+(cc.m_ko/1e4).toFixed(1)+'万口';
+    document.getElementById('cnt-kpi-s').innerHTML=(cc.s_total/1e4).toFixed(0)+'<span class="ku">万口</span>';
+    document.getElementById('cnt-kpi-s-sub').textContent='電灯: '+(cc.s_tei_d/1e4).toFixed(0)+'万口 / 高圧: '+(cc.s_ko/1e4).toFixed(1)+'万口';
+    document.getElementById('cnt-kpi-share').innerHTML=cc.shin_count_pct.toFixed(1)+'<span class="ku">%</span>';
+    document.getElementById('cnt-kpi-share-sub').textContent='販売量シェア: '+LATEST.shin_pct+'% (差 '+(cc.shin_count_pct-LATEST.shin_pct>=0?'+':'')+(cc.shin_count_pct-LATEST.shin_pct).toFixed(1)+'pt)';
+    document.getElementById('cnt-kpi-yen').innerHTML=(cc.m_yen_per_contract_d?Math.round(cc.m_yen_per_contract_d).toLocaleString():'--')+'<span class="ku">円/口</span>';
+    document.getElementById('cnt-kpi-yen-sub').textContent='みなし電灯 / 新電力: '+(cc.s_yen_per_contract_d?Math.round(cc.s_yen_per_contract_d).toLocaleString()+'円/口':'--');
+  }}
+  if((CONTRACTS_COUNT_TS||[]).length>=2){{
+    const shareMap=new Map((SHARE_TS||[]).map(d=>[d.label,d.shin_pct]));
+    const cmpShare=CONTRACTS_COUNT_TS.map(d=>({{
+      label:d.label, cnt:d.shin_count_pct, vol:shareMap.get(d.label)??null
+    }}));
+    drawMultiLine('cnt-share-ts-svg',cmpShare,
+      [{{key:'cnt',color:'#00c8f0',label:'契約口数シェア'}},
+       {{key:'vol',color:'#ff8a65',label:'販売量シェア'}}],
+      900,220);
+    drawMultiLine('cnt-kwh-ts-svg',
+      CONTRACTS_COUNT_TS.filter(d=>d.m_kwh_per_contract_d!=null && d.s_kwh_per_contract_d!=null),
+      [{{key:'m_kwh_per_contract_d',color:'#4fc3f7',label:'みなし'}},
+       {{key:'s_kwh_per_contract_d',color:'#ff8a65',label:'新電力'}}],
+      420,210);
+    drawMultiLine('cnt-yen-ts-svg',
+      CONTRACTS_COUNT_TS.filter(d=>d.m_yen_per_contract_d!=null && d.s_yen_per_contract_d!=null),
+      [{{key:'m_yen_per_contract_d',color:'#4fc3f7',label:'みなし'}},
+       {{key:'s_yen_per_contract_d',color:'#ff8a65',label:'新電力'}}],
+      420,210);
+  }}
+}}
+
+function renderEkigai(){{
+  const ek=LATEST.ekigai || ((EKIGAI_TS||[]).length ? EKIGAI_TS[EKIGAI_TS.length-1] : null);
+  const elVol=document.getElementById('ek-kpi-vol');
+  if(!elVol)return;
+  if(!ek){{
+    elVol.textContent='データなし';
+    return;
+  }}
+  const natTot=(LATEST.minashi_mwh||0)+(LATEST.shin_mwh||0);
+  elVol.innerHTML=ek.total_twh.toFixed(2)+'<span class="ku">TWh</span>';
+  document.getElementById('ek-kpi-vol-sub').textContent='全国販売量比: '+(natTot>0?(ek.total_twh/natTot*100).toFixed(2):'--')+'%';
+  document.getElementById('ek-kpi-price').innerHTML=(ek.unit_price!=null?ek.unit_price.toFixed(2):'--')+'<span class="ku">円/kWh</span>';
+  document.getElementById('ek-kpi-price-sub').textContent=(ek.unit_price!=null)?('みなし全体比 '+((ek.unit_price-LATEST.minashi)>=0?'+':'')+(ek.unit_price-LATEST.minashi).toFixed(2)+' 円/kWh'):'--';
+  const tokyo=(ek.areas||[]).find(a=>a.area==='東京');
+  if(tokyo){{
+    document.getElementById('ek-kpi-tokyo').innerHTML=tokyo.share_pct.toFixed(1)+'<span class="ku">%</span>';
+    document.getElementById('ek-kpi-tokyo-sub').textContent='東京域外販売量: '+tokyo.ekigai_twh.toFixed(2)+' TWh / 全体 '+tokyo.total_twh.toFixed(2)+' TWh';
+  }}
+  const hvPct=ek.total_twh>0?((ek.tokko_twh+ek.ko_twh)/ek.total_twh*100):0;
+  document.getElementById('ek-kpi-hv').innerHTML=hvPct.toFixed(1)+'<span class="ku">%</span>';
+  document.getElementById('ek-kpi-hv-sub').textContent='特高 '+ek.tokko_twh.toFixed(2)+' + 高圧 '+ek.ko_twh.toFixed(2)+' TWh';
+
+  if((ek.areas||[]).length){{
+    drawHBar('ek-area-bar-svg',
+      [...ek.areas].sort((a,b)=>b.share_pct-a.share_pct).map(a=>({{label:a.area,val:a.share_pct}})),
+      400,280,'#00c8f0');
+    const tbl=document.getElementById('ek-area-table');
+    if(tbl){{
+      const mx=Math.max(...ek.areas.map(a=>a.share_pct),1);
+      tbl.innerHTML='<thead><tr><th>エリア</th><th style="text-align:right">域外みなし TWh</th><th style="text-align:right">エリア全体 TWh</th><th style="text-align:right">域外シェア</th><th>バー</th></tr></thead>';
+      const tb=document.createElement('tbody');
+      [...ek.areas].sort((a,b)=>b.share_pct-a.share_pct).forEach(a=>{{
+        const tr=document.createElement('tr');
+        tr.innerHTML=`<td style="font-weight:500">${{a.area}}</td>
+          <td class="tn ca">${{a.ekigai_twh.toFixed(3)}}</td>
+          <td class="tn" style="color:var(--text2)">${{a.total_twh.toFixed(3)}}</td>
+          <td class="tn cg">${{a.share_pct.toFixed(2)}}%</td>
+          <td><div class="mini-b"><div class="mini-bf" style="width:${{a.share_pct/mx*100}}%;background:var(--accent)"></div></div></td>`;
+        tb.appendChild(tr);
+      }});
+      tbl.appendChild(tb);
+    }}
+  }}
+  if((EKIGAI_TS||[]).length>=2){{
+    drawMultiLine('ek-ts-svg',
+      EKIGAI_TS.filter(d=>d.unit_price!=null),
+      [{{key:'unit_price',color:'#00c8f0',label:'平均単価'}},
+       {{key:'price_tokko',color:'#00e676',label:'特高単価'}},
+       {{key:'price_ko',color:'#ff8a65',label:'高圧単価'}}],
+      400,280);
   }}
 }}
 
@@ -2072,18 +2665,30 @@ function buildRecentTable(){{
   t.appendChild(tb);
 }}
 
-// ═══════ RANGE ═══════
+// ═══════ RANGE & FILTERS ═══════
+function _setActiveBtn(btn){{
+  if(!btn||!btn.parentElement)return;
+  btn.parentElement.querySelectorAll('.rb').forEach(b=>b.classList.remove('active'));
+  btn.classList.add('active');
+}}
 function updateRange(months,btn){{
   currentPriceRange=months;
-  document.querySelectorAll('.range .rb').forEach(b=>b.classList.remove('active'));
-  if(btn)btn.classList.add('active');
-  const data=months>0?PRICE_TS.slice(-months):PRICE_TS;
-  drawLineChart('price-main-svg',data,640,210);
+  _setActiveBtn(btn);
+  drawLineChart('price-main-svg',getPriceSeries(months),640,210);
+}}
+function setPriceMode(mode,btn){{
+  currentPriceMode=mode;
+  _setActiveBtn(btn);
+  drawLineChart('price-main-svg',getPriceSeries(currentPriceRange),640,210);
+}}
+function setRegVolt(volt,btn){{
+  currentRegVolt=volt;
+  _setActiveBtn(btn);
+  renderRegional();
 }}
 function updateRangeFull(months,btn){{
   currentFullRange=months;
-  document.querySelectorAll('.range .rb').forEach(b=>b.classList.remove('active'));
-  if(btn)btn.classList.add('active');
+  _setActiveBtn(btn);
   const data=months>0?PRICE_TS.slice(-months):PRICE_TS;
   drawLineChart('price-full-svg',data,900,280);
   drawDiffChart('diff-full-svg',data,420,200);
@@ -2102,10 +2707,15 @@ function showPage(name,btn){{
 }}
 
 // ═══════ CSV DOWNLOAD ═══════
+function _labelToYm(lbl){{
+  const [yy,mm]=lbl.split('/');
+  const yr=parseInt(yy,10)<=30?2000+parseInt(yy,10):1900+parseInt(yy,10);
+  return String(yr).padStart(4,'0')+'-'+String(parseInt(mm,10)).padStart(2,'0');
+}}
 function buildCSVText(){{
   const rows=new Map();
   const get=lbl=>{{
-    if(!rows.has(lbl))rows.set(lbl,{{label:lbl}});
+    if(!rows.has(lbl))rows.set(lbl,{{'年月':_labelToYm(lbl),label:lbl}});
     return rows.get(lbl);
   }};
   (PRICE_TS||[]).forEach(d=>{{
@@ -2120,6 +2730,16 @@ function buildCSVText(){{
     r['新電力シェア_%']=d.shin_pct;
     r['みなし販売量_TWh']=d.minashi_mwh;
     r['新電力販売量_TWh']=d.shin_mwh;
+  }});
+  (CONTRACTS_COUNT_TS||[]).forEach(d=>{{
+    const r=get(d.label);
+    r['みなし契約口数_件']=d.m_total;
+    r['新電力契約口数_件']=d.s_total;
+    r['新電力契約口数シェア_%']=d.shin_count_pct;
+    r['みなし電灯_月間使用量_kWh口']=d.m_kwh_per_contract_d;
+    r['新電力電灯_月間使用量_kWh口']=d.s_kwh_per_contract_d;
+    r['みなし電灯_月額売上_円口']=d.m_yen_per_contract_d;
+    r['新電力電灯_月額売上_円口']=d.s_yen_per_contract_d;
   }});
   const volCols=[
     ['m_tokko','みなし_特高_TWh'],['m_ko','みなし_高圧_TWh'],
@@ -2146,39 +2766,63 @@ function buildCSVText(){{
     (d.areas||[]).forEach(a=>{{
       const area=a.area||'';
       r[area+'_単価_円kWh']=a.total;
-      r[area+'_みなしMWh_TWh']=a.minashi_mwh;
-      r[area+'_新電力MWh_TWh']=a.shin_mwh;
+      r[area+'_高圧単価_円kWh']=a.ko;
+      r[area+'_電灯単価_円kWh']=a.tei_d;
+      r[area+'_みなし販売量_TWh']=a.minashi_mwh;
+      r[area+'_新電力販売量_TWh']=a.shin_mwh;
+      r[area+'_新電力シェア_%']=a.shin_pct;
     }});
   }});
   (REGULATED_TS||[]).forEach(d=>{{
     const r=get(d.label);
-    r['自由料金比率_電灯_%']=d.free_d;
-    r['自由料金比率_電力_%']=d.free_e;
+    const fdPct=(d.free_d_pct!=null)?d.free_d_pct:(d.free_d!=null?Math.round(d.free_d*1000)/10:null);
+    const fePct=(d.free_e_pct!=null)?d.free_e_pct:(d.free_e!=null?Math.round(d.free_e*1000)/10:null);
+    r['自由料金比率_電灯_%']=fdPct;
+    r['自由料金比率_電力_%']=fePct;
+    r['経過措置_電灯単価_円kWh']=d.reg_price_d;
+    r['みなし自由_電灯単価_円kWh']=d.free_price_d;
+    r['経過措置_電力単価_円kWh']=d.reg_price_e;
+    r['みなし自由_電力単価_円kWh']=d.free_price_e;
+    r['経過措置_電灯契約口数']=d.reg_count_d;
+    r['経過措置_電力契約口数']=d.reg_count_e;
   }});
   (CONTRACTS_TS||[]).forEach(d=>{{
     const r=get(d.label);
-    r['みなし_新規契約数']=d.minashi_new;
-    r['みなし_解約数']=d.minashi_cancel;
-    r['新電力_新規契約数']=d.shin_new;
-    r['新電力_解約数']=d.shin_cancel;
-    r['みなし_純増数']=d.net_minashi;
-    r['新電力_純増数']=d.net_shin;
+    r['一般送配電_新規契約数']=d.dso_new;
+    r['一般送配電_解約数']=d.dso_cancel;
+    r['域内みなし_新規契約数']=d.minashi_new;
+    r['域内みなし_解約数']=d.minashi_cancel;
+    r['その他小売_新規契約数']=d.shin_new;
+    r['その他小売_解約数']=d.shin_cancel;
+    r['域内みなし_純増数']=d.net_minashi;
+    r['その他小売_純増数']=d.net_shin;
   }});
   (SWITCHING_TS||[]).forEach(d=>{{
     const r=get(d.label);
-    r['みなし→新電力_件数']=d.minashi_to_shin;
-    r['新電力→みなし_件数']=d.shin_to_minashi;
-    r['新電力→新電力_件数']=d.shin_to_shin;
+    r['域内みなし→その他小売_件数']=d.minashi_to_shin;
+    r['その他小売→域内みなし_件数']=d.shin_to_minashi;
+    r['その他小売→その他小売_件数']=d.shin_to_shin;
     r['スイッチング純流出入_件数']=d.net;
+    r['社内変更_規制→自由_件数']=d.internal_reg_to_free;
+    r['社内変更_自由→規制_件数']=d.internal_free_to_reg;
+  }});
+  (EKIGAI_TS||[]).forEach(d=>{{
+    const r=get(d.label);
+    r['域外みなし販売量_TWh']=d.total_twh;
+    r['域外みなし単価_円kWh']=d.unit_price;
+    r['域外みなし_特高_TWh']=d.tokko_twh;
+    r['域外みなし_高圧_TWh']=d.ko_twh;
+    r['域外みなし_電灯_TWh']=d.tei_d_twh;
   }});
   if(rows.size===0)return '';
   const sortKey=lbl=>{{
     const [yr,mo]=lbl.split('/');
-    return parseInt(yr,10)*100+parseInt(mo,10);
+    const y=parseInt(yr,10)<=30?2000+parseInt(yr,10):1900+parseInt(yr,10);
+    return y*100+parseInt(mo,10);
   }};
   const sortedLabels=[...rows.keys()].sort((a,b)=>sortKey(a)-sortKey(b));
-  const fieldnames=['label'];
-  const seen=new Set(['label']);
+  const fieldnames=['年月','label'];
+  const seen=new Set(['年月','label']);
   sortedLabels.forEach(lbl=>{{
     Object.keys(rows.get(lbl)).forEach(k=>{{
       if(!seen.has(k)){{fieldnames.push(k);seen.add(k);}}
@@ -2383,27 +3027,25 @@ def get_processed_labels() -> set[str]:
         d = json.load(f)
     return {x['label'] for x in d.get('price_ts', [])}
 
-def get_processed_revised_files() -> set[str]:
-    """data.json に適用済みの修正版(_r)ファイル名セット"""
+def get_source_files_map() -> dict[str, str]:
+    """data.json に記録済みの {label: 採用ファイル名} マップ"""
     if not DATA_FILE.exists():
-        return set()
+        return {}
     with open(DATA_FILE, encoding='utf-8') as f:
         d = json.load(f)
-    return set(d.get('meta', {}).get('processed_revised_files', []))
+    return dict(d.get('meta', {}).get('source_files', {}))
 
-def record_processed_revised_file(fname: str):
-    """適用済みの修正版(_r)ファイル名を data.json の meta に記録"""
-    if not DATA_FILE.exists():
-        return
-    with open(DATA_FILE, encoding='utf-8') as f:
-        d = json.load(f)
-    meta = d.setdefault('meta', {})
-    recorded = set(meta.get('processed_revised_files', []))
-    if fname not in recorded:
-        recorded.add(fname)
-        meta['processed_revised_files'] = sorted(recorded)
-        with open(DATA_FILE, 'w', encoding='utf-8') as f:
-            json.dump(d, f, ensure_ascii=False, indent=2)
+def _is_newer_file(candidate_fname: str, current_fname: str | None) -> bool:
+    """candidate_fname が current_fname より新しい公表ファイルか（_r / 非_r 問わず判定）"""
+    if not current_fname:
+        return True
+    if candidate_fname == current_fname:
+        return False
+    c_info = parse_filename(candidate_fname)
+    cur_info = parse_filename(current_fname)
+    if c_info and cur_info:
+        return c_info['sort_key'] > cur_info['sort_key']
+    return candidate_fname > current_fname
 
 class _TeeWriter:
     """標準出力とメモリバッファの両方に書き込む簡易Tee"""
@@ -2448,50 +3090,70 @@ def write_auto_logs(
         f.write(header + output_text)
 
 def detect_period_label(path: Path) -> str | None:
-    """Excel を読み込んで期間ラベルを返す（新・旧フォーマット対応）"""
+    """Excel を高速に読み込んで期間ラベルを返す"""
     try:
-        xl = pd.ExcelFile(str(path))
-        sheets = xl.sheet_names
-        if not is_new_format(sheets):
-            return None
-        era_info = get_era_year_month(sheets)
-        if era_info:
-            year, month = era_info
-            return f"{year % 100}/{month}"
-        vol_sheet = get_sheet(sheets, '販売電力量')
-        df = pd.read_excel(xl, sheet_name=vol_sheet, header=None, nrows=1)
-        cell0 = df.iloc[0, 0]
-        # 日付値
-        try:
-            dv = pd.to_datetime(cell0)
-            if pd.notna(dv) and 2015 <= dv.year <= 2030:
-                return f"{int(dv.strftime('%y'))}/{int(dv.strftime('%m'))}"
-        except Exception:
-            pass
-        # 文字列元号「令和元年5月度」
-        GENGO_RE_CELL = re.compile(r'(明治|大正|昭和|平成|令和)(\d+|元)年(\d+)月')
-        ERA_KANJI = {'明治':1868,'大正':1912,'昭和':1926,'平成':1989,'令和':2019}
-        m = GENGO_RE_CELL.search(str(cell0))
-        if m:
-            yr  = 1 if m.group(2) == '元' else int(m.group(2))
-            yr_w = ERA_KANJI[m.group(1)] + yr - 1
-            return f"{yr_w % 100}/{int(m.group(3))}"
-        # col1 YYYYMM数値
-        try:
-            yyyymm = int(float(df.iloc[0, 1]))
-            if 201600 <= yyyymm <= 203012:
-                return f"{(yyyymm // 100) % 100}/{yyyymm % 100}"
-        except Exception:
-            pass
-        return None
+        with _XlsxWorkbook(path) as wb:
+            if not is_supported_format(wb.sheet_names):
+                return None
+            era_info = get_era_year_month(wb.sheet_names)
+            if era_info:
+                year, month = era_info
+                return f"{year % 100}/{month}"
+            vol_sheet = get_sheet(wb.sheet_names, '販売電力量')
+            sv = wb.read_sheet(vol_sheet, max_row=2)
+            _, label, _ = _extract_period_from_wb(wb, sv, vol_sheet)
+            return label
     except Exception:
         return None
+
+def rebuild_all_from_storage() -> dict:
+    """data_storage/ の全 Excel から data.json / HTML / CSV を完全再構築"""
+    all_files = get_storage_files_sorted()
+    if not all_files:
+        raise FileNotFoundError("data_storage に xlsx ファイルが見つかりません")
+
+    # 同月ファイルが複数ある場合は sort_key 最新（_r・後日付差し替え含む）のみ採用
+    latest_by_label: dict[str, Path] = {}
+    errors = 0
+    for p in all_files:
+        lbl = detect_period_label(p)
+        if lbl is None:
+            print(f"  ⚠ 期間取得失敗（スキップ）: {p.name}")
+            errors += 1
+            continue
+        cur = latest_by_label.get(lbl)
+        if cur is None or _is_newer_file(p.name, cur.name):
+            latest_by_label[lbl] = p
+
+    data = _empty_data_dict()
+    sorted_items = sorted(latest_by_label.items(), key=lambda kv: label_to_int(kv[0]))
+    for lbl, path in sorted_items:
+        entry = parse_egc_file(path)
+        _merge_entry_into_data(data, entry, source_fname=path.name, overwrite=True)
+
+    with open(DATA_FILE, 'w', encoding='utf-8') as f:
+        json.dump(data, f, ensure_ascii=False, indent=2)
+    print(f"  ✓ data.json 再構築完了: {len(data['price_ts'])}ヶ月 "
+          f"({data['price_ts'][0]['label']} 〜 {data['price_ts'][-1]['label']}, "
+          f"最新={data['meta']['last_updated']}, エラー={errors}件)")
+    generate_html(data)
+    csv_path = export_csv(data)
+    if csv_path:
+        print(f"  ✓ {csv_path.name} を更新しました")
+    return data
+
 def main():
     print("\n⚡ EGC ダッシュボード更新スクリプト")
 
+    # ────────── --rebuild モード（data_storage から完全再構築）──────────
+    if len(sys.argv) >= 2 and sys.argv[1] == '--rebuild':
+        print("  モード: data_storage の全Excelから完全再構築\n")
+        rebuild_all_from_storage()
+        print("\n✅ 再構築が完了しました！")
+        sys.exit(0)
+
     # ────────── --debug-html モード ──────────
     if len(sys.argv) >= 2 and sys.argv[1] == '--debug-html':
-        # 候補ページを全部試す
         candidates = [
             '/info/business/report/results_log.html',
             '/info/business/report/results_log2.html',
@@ -2500,7 +3162,6 @@ def main():
             '/info/business/report/results_old.html',
             '/info/business/report/results_archive.html',
         ]
-        import re as _re
         PAT = re.compile(r'/info/public/excel/+([A-Za-z0-9_]+\.xlsx)', re.IGNORECASE)
         for path in candidates:
             url = BASE_URL + path
@@ -2565,8 +3226,7 @@ def main():
             else:
                 print(f"  合計 {len(filenames)} 件のExcelを確認\n")
 
-            # 事前チェック: data_storage内に破損ファイル（WAFチャレンジページ等が
-            # 誤ってxlsxとして保存されたもの）がないか確認
+            # 事前チェック: data_storage内に破損ファイル（WAFチャレンジページ等）がないか確認
             bad_files = []
             if STORAGE_DIR.exists():
                 for p in STORAGE_DIR.glob('*.xlsx'):
@@ -2591,42 +3251,37 @@ def main():
             else:
                 print("2. ダウンロードはスキップしました（サイト未到達のため）\n")
 
-            print("3. 未処理ファイルを data.json に反映中...")
+            print("3. 未処理・差し替え訂正ファイルを data.json に反映中...")
             all_files = get_storage_files_sorted()
             processed = get_processed_labels()
-            processed_revised = get_processed_revised_files()
+            source_files = get_source_files_map()
 
-            # _r（修正版）の処理：同じ月の正規版より後で処理されるため
-            # 未適用の _r のみ強制上書きし、適用済み _r は重複再処理をスキップする
-            revised_fnames = {p.name for p in all_files if parse_filename(p.name) and parse_filename(p.name)['is_revised']}
-
+            # 同月で複数のファイルがある場合は最新 sort_key のファイルのみ対象にする
+            latest_file_by_label: dict[str, Path] = {}
             for path in all_files:
                 lbl = detect_period_label(path)
                 if lbl is None:
                     print(f"  ⚠ 期間取得失敗: {path.name}")
                     errors += 1
                     continue
-                is_revised = path.name in revised_fnames
-                if is_revised and path.name in processed_revised:
-                    skipped += 1
-                    continue
-                if lbl in processed and not is_revised:
+                cur = latest_file_by_label.get(lbl)
+                if cur is None or _is_newer_file(path.name, cur.name):
+                    latest_file_by_label[lbl] = path
+
+            for lbl, path in sorted(latest_file_by_label.items(), key=lambda kv: label_to_int(kv[0])):
+                cur_src = source_files.get(lbl)
+                is_replacement = (lbl in processed) and _is_newer_file(path.name, cur_src)
+                if lbl in processed and not is_replacement:
                     skipped += 1
                     continue
                 try:
-                    entry = parse_egc_file(str(path))
-                    tag = " [修正版・上書き]" if is_revised else ""
+                    entry = parse_egc_file(path)
+                    tag = f" [差し替え上書き: {cur_src or '旧'} → {path.name}]" if is_replacement else ""
                     print(f"  {path.name}{tag}")
                     print(f"    {entry['label_full']}  みなし:{entry['minashi']:.2f}  新電力:{entry['shin']:.2f}  新電力シェア:{entry['shin_pct']}%")
-                    # _r の場合は既存エントリを削除してから追加
-                    if is_revised and lbl in processed:
-                        _remove_label_from_data(lbl)
-                        processed.discard(lbl)
-                    update_data_json(entry)
-                    if is_revised:
-                        record_processed_revised_file(path.name)
-                        processed_revised.add(path.name)
+                    update_data_json(entry, source_fname=path.name, overwrite=is_replacement)
                     processed.add(lbl)
+                    source_files[lbl] = path.name
                     updated += 1
                     updated_files.append(path.name)
                 except Exception as e:
@@ -2636,7 +3291,7 @@ def main():
             print(f"\n  更新: {updated}件 / スキップ: {skipped}件 / エラー: {errors}件\n")
 
             if updated > 0:
-                print("4. HTML 再生成中...")
+                print("4. HTML・CSV 再生成中...")
                 with open(DATA_FILE, encoding='utf-8') as f:
                     data = json.load(f)
                 generate_html(data)
@@ -2701,21 +3356,15 @@ def main():
         with open(DATA_FILE, encoding='utf-8') as f:
             data = json.load(f)
 
-        # price_ts の最新ラベルを特定
         if not data.get('price_ts'):
             print("price_ts が空です")
             sys.exit(1)
-        def _lbl2int(l):
-            yy, mm = l.split('/')
-            yr = 2000 + int(yy) if int(yy) <= 30 else 1900 + int(yy)
-            return yr * 100 + int(mm)
-        newest_lbl = max(data['price_ts'], key=lambda d: _lbl2int(d['label']))['label']
+        newest_lbl = max(data['price_ts'], key=lambda d: label_to_int(d['label']))['label']
         print(f"  最新月: {newest_lbl}")
 
-        # data_storage から最新月に対応するファイルを探して再parse
         storage_files = get_storage_files_sorted()
         target = None
-        for p in reversed(storage_files):  # 新しい順に探す（_r優先）
+        for p in reversed(storage_files):
             lbl = detect_period_label(p)
             if lbl == newest_lbl:
                 target = p
@@ -2723,29 +3372,16 @@ def main():
 
         if target:
             print(f"  再parse: {target.name}")
-            entry = parse_egc_file(str(target))
+            entry = parse_egc_file(target)
             data['latest'] = entry
             yy, mm = newest_lbl.split('/')
             yr = 2000 + int(yy) if int(yy) <= 30 else 1900 + int(yy)
-            data['meta']['last_updated'] = f"{yr}年{int(mm)}月"
+            data.setdefault('meta', {})['last_updated'] = f"{yr}年{int(mm)}月"
             with open(DATA_FILE, 'w', encoding='utf-8') as f:
                 json.dump(data, f, ensure_ascii=False, indent=2)
             print(f"  ✓ latest を {entry['label_full']} で更新しました")
-            print(f"    vol_breakdown: {'あり' if entry.get('vol_breakdown') else 'なし'}")
-            print(f"    price_breakdown: {'あり' if entry.get('price_breakdown') else 'なし'}")
-            print(f"    regulated: {'あり' if entry.get('regulated') else 'なし'}")
         else:
             print(f"  ⚠ data_storage に {newest_lbl} のファイルが見つかりません")
-            print(f"  data_storage の場所: {STORAGE_DIR}")
-            print(f"  data_storage の存在: {STORAGE_DIR.exists()}")
-            if STORAGE_DIR.exists():
-                all_f = list(STORAGE_DIR.glob('*.xlsx'))
-                print(f"  data_storage 内ファイル数: {len(all_f)}")
-                if all_f:
-                    all_f.sort()
-                    print(f"  最新ファイル: {all_f[-1].name}")
-            print(f"  → 最新月ファイルを直接指定してください:")
-            print(f"     python update_dashboard.py <最新月のファイル.xlsx>")
 
         generate_html(data)
         print("  ✓ HTML を再生成しました")
@@ -2767,7 +3403,7 @@ def main():
             print("  ⚠ 出力できるデータがありません（data.json の時系列が空です）")
             sys.exit(1)
         print(f"  ✓ CSV 出力完了: {result}")
-        print(f"    行数: {len(data.get('price_ts', []))}件（label: 年月 をキーに横結合）")
+        print(f"    行数: {len(data.get('price_ts', []))}件（年月をキーに横結合）")
         sys.exit(0)
 
     # ────────── --inspect モード（シート構造診断）──────────
@@ -2776,35 +3412,26 @@ def main():
         if target:
             files = [Path(target)]
         else:
-            files = get_storage_files_sorted()
+            files = get_storage_files_sorted()[-5:]
             if not files:
                 print("data_storage にファイルがありません")
                 sys.exit(1)
-            # 失敗しそうなファイルを抽出（旧フォーマット候補）
-            files = [f for f in files if not is_new_format(
-                pd.ExcelFile(str(f)).sheet_names)][:5]
-            print(f"旧フォーマット候補 最大5件を診断:\n")
+            print("直近5件のシート構造を診断:\n")
 
         for fpath in files:
             fpath = Path(fpath)
             print(f"{'='*60}")
             print(f"ファイル: {fpath.name}")
             try:
-                xl = pd.ExcelFile(str(fpath))
-                sheets = xl.sheet_names
-                print(f"シート数: {len(sheets)}")
-                for s in sheets:
-                    print(f"  シート名: {repr(s)}")
-                    try:
-                        df = pd.read_excel(xl, sheet_name=s, header=None, nrows=5)
-                        print(f"  先頭5行×5列:")
-                        for r in range(min(5, len(df))):
-                            row = [repr(df.iloc[r,c]) if c < df.shape[1] else '' for c in range(min(5,df.shape[1]))]
+                with _XlsxWorkbook(fpath) as wb:
+                    sheets = wb.sheet_names
+                    print(f"シート数: {len(sheets)}  対応フォーマット: {is_supported_format(sheets)}")
+                    for s in sheets:
+                        print(f"  シート名: {repr(s)}")
+                        grid = wb.read_sheet(s, max_row=5)
+                        for r in range(min(5, grid.nrows)):
+                            row = [grid.get(r, c, '') for c in range(min(6, grid.ncols))]
                             print(f"    Row{r}: {row}")
-                    except Exception as e:
-                        print(f"  読み込みエラー: {e}")
-                print(f"新フォーマット: {is_new_format(sheets)}")
-                print(f"旧元号フォーマット: {is_old_era_format(sheets)}")
             except Exception as e:
                 print(f"エラー: {e}")
             print()
@@ -2817,11 +3444,11 @@ def main():
         print("  python update_dashboard.py --auto                   # 自動ダウンロード＋更新（logs/に記録）")
         print("  python update_dashboard.py --auto --fail-on-error   # エラー/サイト未到達時に終了コード1")
         print("  python update_dashboard.py --auto --no-log          # ログ保存なしで自動実行")
+        print("  python update_dashboard.py --rebuild                # data_storage全件からdata.json/HTML/CSV再構築")
         print("  python update_dashboard.py --export-csv             # data.json を CSV に出力")
         print("  python update_dashboard.py --list                   # 収集できるExcelリンク一覧を表示")
-        print("  python update_dashboard.py --inspect                # 旧フォーマットのシート構造を診断")
-        print("  python update_dashboard.py --inspect FILE.xlsx      # 特定ファイルを診断")
-        print("  python update_dashboard.py <ファイル.xlsx>          # 手動でファイルを指定")
+        print("  python update_dashboard.py --inspect [FILE.xlsx]    # シート構造を診断")
+        print("  python update_dashboard.py <ファイル.xlsx>          # 手動でファイルを指定して反映")
         sys.exit(0)
 
     path = sys.argv[1]
@@ -2840,11 +3467,12 @@ def main():
     print()
 
     print("2. data.json 更新中...")
-    data = update_data_json(entry)
+    data = update_data_json(entry, source_fname=Path(path).name, overwrite=True)
     print()
 
-    print("3. HTML 生成中...")
+    print("3. HTML・CSV 生成中...")
     generate_html(data)
+    export_csv(data)
     print()
 
     print("✅ 完了！ electricity_dashboard.html をブラウザで開いてください。")

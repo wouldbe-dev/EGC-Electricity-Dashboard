@@ -1,2 +1,5 @@
-pandas>=2.0.0
-openpyxl>=3.1.0
+# update_dashboard.py は Python 3.10+ の標準ライブラリのみで動作します（外部パッケージ不要）
+# monitoring_scraper.py を利用する場合のみ以下が必要です:
+# pdfplumber
+# pdf2image
+# pillow
