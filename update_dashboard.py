@@ -1607,9 +1607,18 @@ tr:hover td{{background:rgba(255,255,255,.015)}}
       <svg id="sw-regional-svg" height="240" viewBox="0 0 380 240"></svg>
     </div>
   </div>
+  <div class="gf card" style="margin-top:12px;padding:10px 14px;display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap">
+    <div style="font-size:11px;color:var(--text2)">
+      <strong style="color:var(--text)">経年推移の表示切替</strong> — 毎年3〜4月の引っ越し急増（および24/4元データ九州エリアの突出値）をならしてトレンドを見るには「12ヶ月移動平均」を選択
+    </div>
+    <div class="range" id="sw-mode-toggle">
+      <button class="rb active" onclick="setSwMode('monthly',this)">月次</button>
+      <button class="rb" onclick="setSwMode('ma12',this)">12ヶ月移動平均</button>
+    </div>
+  </div>
   <div class="g2" style="margin-top:12px">
     <div class="card">
-      <div class="card-hd"><span class="ct">域内みなし 新規・解約の経年推移</span><span class="badge bb">件/月</span></div>
+      <div class="card-hd"><span class="ct">域内みなし 新規・解約の経年推移</span><span class="badge bb" id="sw-unit-1">件/月</span></div>
       <svg id="sw-minashi-ts-svg" width="100%" height="200" viewBox="0 0 420 200"></svg>
       <div style="display:flex;gap:16px;margin-top:4px;font-size:11px">
         <span style="color:var(--minashi)">── 新規</span>
@@ -2522,6 +2531,29 @@ function renderRegulated(){{
   }}
 }}
 
+let currentSwMode='monthly';
+
+function toMA12(arr, keys){{
+  if(!arr || arr.length<12)return arr||[];
+  const out=[];
+  for(let i=11;i<arr.length;i++){{
+    const row={{label:arr[i].label}};
+    keys.forEach(k=>{{
+      let sum=0;
+      for(let j=i-11;j<=i;j++) sum+=(arr[j][k]||0);
+      row[k]=Math.round(sum/12);
+    }});
+    out.push(row);
+  }}
+  return out;
+}}
+
+function setSwMode(mode, btn){{
+  currentSwMode=mode;
+  _setActiveBtn(btn);
+  renderSwitching();
+}}
+
 function renderSwitching(){{
   const L=LATEST;
   const sw=L.switching;
@@ -2530,29 +2562,36 @@ function renderSwitching(){{
     {{label:'その他→域内みなし',val:sw.shin_to_minashi}},
     {{label:'その他→その他',val:sw.shin_to_shin}},
   ],380,240,'#ff8a65');
-  if(SWITCHING_TS.length>=2){{
+  const isMA = currentSwMode==='ma12';
+  const swSeries = isMA
+    ? toMA12(SWITCHING_TS, ['net','minashi_to_shin','shin_to_minashi','internal_reg_to_free','internal_free_to_reg'])
+    : SWITCHING_TS;
+  const conSeries = isMA
+    ? toMA12(CONTRACTS_TS, ['minashi_new','minashi_cancel','shin_new','shin_cancel','dso_new','dso_cancel'])
+    : CONTRACTS_TS;
+  if(swSeries.length>=2){{
     drawMultiLine('sw-ts-svg',
-      SWITCHING_TS,
+      swSeries,
       [{{key:'net',color:'#ff8a65',label:'純流出'}},
        {{key:'minashi_to_shin',color:'#ff6535',label:'域内みなし→その他'}},
        {{key:'shin_to_minashi',color:'#4fc3f7',label:'その他→域内みなし'}}],
       900,200);
     drawMultiLine('sw-internal-ts-svg',
-      SWITCHING_TS,
+      swSeries,
       [{{key:'internal_reg_to_free',color:'#00e676',label:'規制→自由'}},
        {{key:'internal_free_to_reg',color:'#ffd740',label:'自由→規制'}}],
       420,200);
   }}
-  if(CONTRACTS_TS.length>=2){{
-    drawMultiLine('sw-minashi-ts-svg',CONTRACTS_TS,
+  if(conSeries.length>=2){{
+    drawMultiLine('sw-minashi-ts-svg',conSeries,
       [{{key:'minashi_new',color:'#4fc3f7',label:'新規'}},
        {{key:'minashi_cancel',color:'#ff4444',label:'解約'}}],
       420,200);
-    drawMultiLine('sw-shin-ts-svg',CONTRACTS_TS,
+    drawMultiLine('sw-shin-ts-svg',conSeries,
       [{{key:'shin_new',color:'#ff8a65',label:'新規'}},
        {{key:'shin_cancel',color:'#ff4444',label:'解約'}}],
       420,200);
-    drawMultiLine('sw-dso-ts-svg',CONTRACTS_TS,
+    drawMultiLine('sw-dso-ts-svg',conSeries,
       [{{key:'dso_new',color:'#ffd740',label:'新規'}},
        {{key:'dso_cancel',color:'#ff4444',label:'解約'}}],
       420,200);
