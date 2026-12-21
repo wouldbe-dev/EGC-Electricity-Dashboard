@@ -1,21 +1,28 @@
-=== Run at 2026-12-14 10:32:48 JST | status=NO_CHANGE ===
+=== Run at 2026-12-21 10:18:07 JST | status=UPDATED ===
   モード: 自動ダウンロード＋更新
 
 1. EGCサイトからExcelリンクを収集中...
-  results.html: 52件 発見
+  results.html: 53件 発見
   results_log.html: 72件 発見
   ⚠ results_log2.html 取得失敗: HTTPError: HTTP Error 403: Forbidden
   ⚠ results_log3.html 取得失敗: HTTPError: HTTP Error 403: Forbidden
-  合計 124 件のExcelを確認
+  合計 125 件のExcelを確認
 
 2. 未保存ファイルをダウンロード中...
-  ダウンロード: 0件 / 既存スキップ: 124件 / 失敗: 0件
+  ✓ 20261214001b.xlsx  (37 KB)
+  ダウンロード: 1件 / 既存スキップ: 124件 / 失敗: 0件
 
 3. 未処理・差し替え訂正ファイルを data.json に反映中...
+  20261214001b.xlsx
+    2026年8月  みなし:21.82  新電力:25.35  新電力シェア:24.6%
+  ✓ data.json 更新完了 (price_ts: 125件, latest: 2026年8月)
 
-  更新: 0件 / スキップ: 124件 / エラー: 0件
+  更新: 1件 / スキップ: 124件 / エラー: 0件
 
-  データに変更なし（HTMLは最新状態）
+4. HTML・CSV 再生成中...
+  ✓ HTML 生成完了: /home/runner/work/EGC-Electricity-Dashboard/EGC-Electricity-Dashboard/electricity_dashboard.html
+  ✓ electricity_dashboard.html を更新しました
+  ✓ electricity_data.csv を更新しました
 
 ✅ 完了！ electricity_dashboard.html をブラウザで開いてください。
     （CSVも必要な場合: python update_dashboard.py --export-csv）
