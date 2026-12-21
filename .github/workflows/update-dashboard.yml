@@ -105,7 +105,8 @@ jobs:
 
   deploy_pages:
     needs: update
-    if: always() && (needs.update.result == 'success' || needs.update.result == 'skipped')
+    # 一部のファイルでエラーが出ても、更新できた分は公開する（失敗自体は update ジョブに残る）
+    if: always() && needs.update.result != 'cancelled'
     runs-on: ubuntu-latest
     environment:
       name: github-pages

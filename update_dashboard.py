@@ -66,6 +66,8 @@ LIST_PAGES    = [
     '/info/business/report/results_log2.html',   # 旧ログページ（存在すれば）
     '/info/business/report/results_log3.html',
 ]
+# 取得できなければ新着・差し替えを見逃すおそれがあるページ（失敗時はエラー扱い）
+REQUIRED_PAGES = LIST_PAGES[:2]
 # /info/public/excel/ 以下の xlsx を全取得（スラッシュ1本・2本どちらも対応）
 EXCEL_RE      = re.compile(r'/info/public/excel/+([A-Za-z0-9_]+\.xlsx)', re.IGNORECASE)
 # ファイル名解析: [8-9桁日付+連番][バージョン文字][オプション_r]
@@ -529,44 +531,57 @@ def _parse_egc_workbook(wb: _XlsxWorkbook) -> dict:
     ek_prc_hdr = sp.find_row('域外みなし', col=0, start_row=28)
     if ek_vol_hdr is not None:
         r_nat = sv.find_row('全国計', col=0, start_row=ek_vol_hdr)
-        r_area = sv.find_row('域外みなし', col=0, start_row=(r_nat + 1) if r_nat is not None else ek_vol_hdr + 1)
-        r_all = sv.find_row('全体', col=0, start_row=r_area) if r_area is not None else None
+        # エリア別表は「表題（域外みなし小売 合計）→ 供給区域ヘッダー → 域外みなし → 全体」の順。
+        # 表題も「域外みなし」で始まるため、必ずヘッダー行より下からデータ行を探す
+        ek_ctx = f'{vol_sheet} 域外みなし表'
+        if r_nat is None:
+            raise ValueError(f"書式変更を検知 ({ek_ctx}): 全国計の行が見つかりません")
+        r_ahdr = sv.find_row('供給', col=0, start_row=r_nat + 1)
+        r_area = sv.find_row('域外みなし', col=0, start_row=r_ahdr + 1) if r_ahdr is not None else None
+        r_all  = sv.find_row('全体', col=0, start_row=r_area + 1) if r_area is not None else None
+        if r_all is None:
+            raise ValueError(f"書式変更を検知 ({ek_ctx}): エリア別の行が見つかりません")
+        for i, area in enumerate(AREAS):
+            _assert_area(sv.text(r_ahdr, 1 + i), area, f'{ek_ctx} R{r_ahdr}[{1+i}]')
         r_pnat = sp.find_row('全国計', col=0, start_row=ek_prc_hdr) if ek_prc_hdr is not None else None
-        if r_nat is not None:
-            ek_tokko = sv.num(r_nat, 1); ek_ko = sv.num(r_nat, 2)
-            ek_tei_d = sv.num(r_nat, 4); ek_tei_e = sv.num(r_nat, 5)
-            ek_tot   = sv.num(r_nat, 6) or (ek_tokko + ek_ko + ek_tei_d + ek_tei_e)
+        ek_tokko = sv.num(r_nat, 1); ek_ko = sv.num(r_nat, 2)
+        ek_tei_d = sv.num(r_nat, 4); ek_tei_e = sv.num(r_nat, 5)
+        ek_tot   = sv.num(r_nat, 6) or (ek_tokko + ek_ko + ek_tei_d + ek_tei_e)
 
-            ep_tokko = sp.num(r_pnat, 1) if r_pnat is not None else 0.0
-            ep_ko    = sp.num(r_pnat, 2) if r_pnat is not None else 0.0
-            ep_tei_d = sp.num(r_pnat, 4) if r_pnat is not None else 0.0
-            ep_tei_e = sp.num(r_pnat, 5) if r_pnat is not None else 0.0
-            ep_tot   = sp.num(r_pnat, 6) if r_pnat is not None else 0.0
+        ep_tokko = sp.num(r_pnat, 1) if r_pnat is not None else 0.0
+        ep_ko    = sp.num(r_pnat, 2) if r_pnat is not None else 0.0
+        ep_tei_d = sp.num(r_pnat, 4) if r_pnat is not None else 0.0
+        ep_tei_e = sp.num(r_pnat, 5) if r_pnat is not None else 0.0
+        ep_tot   = sp.num(r_pnat, 6) if r_pnat is not None else 0.0
 
-            ek_areas = []
-            if r_area is not None and r_all is not None:
-                for i, area in enumerate(AREAS):
-                    av = sv.num(r_area, 1 + i)
-                    tv = sv.num(r_all, 1 + i)
-                    ek_areas.append({
-                        'area':       area,
-                        'ekigai_twh': round(av / 1e6, 3),
-                        'total_twh':  round(tv / 1e6, 3),
-                        'share_pct':  round(av / tv * 100, 2) if tv > 0 else 0.0,
-                    })
-            ekigai = {
-                'total_twh':   round(ek_tot / 1e6, 3),
-                'tokko_twh':   round(ek_tokko / 1e6, 3),
-                'ko_twh':      round(ek_ko / 1e6, 3),
-                'tei_d_twh':   round(ek_tei_d / 1e6, 3),
-                'tei_e_twh':   round(ek_tei_e / 1e6, 3),
-                'unit_price':  unit_price(ep_tot, ek_tot) if ep_tot > 0 else None,
-                'price_tokko': unit_price(ep_tokko, ek_tokko) if ep_tokko > 0 else None,
-                'price_ko':    unit_price(ep_ko, ek_ko) if ep_ko > 0 else None,
-                'price_tei_d': unit_price(ep_tei_d, ek_tei_d) if ep_tei_d > 0 else None,
-                'price_tei_e': unit_price(ep_tei_e, ek_tei_e) if ep_tei_e > 0 else None,
-                'areas':       ek_areas,
-            }
+        ek_areas = []
+        for i, area in enumerate(AREAS):
+            av = sv.num(r_area, 1 + i)
+            tv = sv.num(r_all, 1 + i)
+            ek_areas.append({
+                'area':       area,
+                'ekigai_twh': round(av / 1e6, 3),
+                'total_twh':  round(tv / 1e6, 3),
+                'share_pct':  round(av / tv * 100, 2) if tv > 0 else 0.0,
+            })
+        # 検算: エリア別の合計は全国計と一致するはず（許容差0.1%）
+        area_sum = sum(sv.num(r_area, 1 + i) for i in range(len(AREAS)))
+        if abs(area_sum - ek_tot) > max(1.0, ek_tot * 0.001):
+            raise ValueError(f"域外みなしのエリア別合計が全国計と不一致: {area_sum} / {ek_tot}")
+
+        ekigai = {
+            'total_twh':   round(ek_tot / 1e6, 3),
+            'tokko_twh':   round(ek_tokko / 1e6, 3),
+            'ko_twh':      round(ek_ko / 1e6, 3),
+            'tei_d_twh':   round(ek_tei_d / 1e6, 3),
+            'tei_e_twh':   round(ek_tei_e / 1e6, 3),
+            'unit_price':  unit_price(ep_tot, ek_tot) if ep_tot > 0 else None,
+            'price_tokko': unit_price(ep_tokko, ek_tokko) if ep_tokko > 0 else None,
+            'price_ko':    unit_price(ep_ko, ek_ko) if ep_ko > 0 else None,
+            'price_tei_d': unit_price(ep_tei_d, ek_tei_d) if ep_tei_d > 0 else None,
+            'price_tei_e': unit_price(ep_tei_e, ek_tei_e) if ep_tei_e > 0 else None,
+            'areas':       ek_areas,
+        }
 
     # ── 8. 集計 ──
     minashi_unit = unit_price(ms_total, m_total)
@@ -1146,13 +1161,13 @@ tr:hover td{{background:rgba(255,255,255,.015)}}
       <div class="card-hd"><span class="ct">新電力シェア</span><span class="badge bg">販売量比</span></div>
       <div class="kv cs" id="kpi-share">--<span class="ku">%</span></div>
       <div class="kc" id="kpi-share-sub" style="color:var(--text2)"></div>
-      <div class="kl">2016年4月時点: 5.2%</div>
+      <div class="kl" id="kpi-share-first"></div>
     </div>
     <div class="card">
       <div class="card-hd"><span class="ct">価格差</span><span class="badge bv">新電力−みなし</span></div>
       <div class="kv" id="kpi-diff" style="color:var(--accent3)">--<span class="ku">円/kWh</span></div>
       <div class="kc" id="kpi-diff-sub" style="color:var(--text2)"></div>
-      <div class="kl">ピーク: +5.56円 (2023年2月)</div>
+      <div class="kl" id="kpi-diff-peak"></div>
     </div>
   </div>
 
@@ -1867,12 +1882,13 @@ function drawLineChart(svgId,data,W,H,showDiff=true){{
   const last=data[n-1];
   svg.appendChild(svgEl('circle',{{cx:sx(n-1),cy:sy(last.minashi),r:'3',fill:'#4fc3f7'}}));
   svg.appendChild(svgEl('circle',{{cx:sx(n-1),cy:sy(last.shin),r:'3',fill:'#ff8a65'}}));
-  // Hover
+  // Hover（判定幅はデータ点の間隔に合わせ、隣の月と重ならないようにする）
+  const step=w/(n-1);
   data.forEach((d,i)=>{{
     const x=sx(i);
     const vl=svgEl('line',{{x1:x,x2:x,y1:pt,y2:pt+h,stroke:'rgba(255,255,255,.06)','stroke-width':'1'}});
     svg.appendChild(vl);
-    const hit=svgEl('rect',{{x:x-5,y:pt,width:10,height:h,fill:'transparent',cursor:'crosshair'}});
+    const hit=svgEl('rect',{{x:x-step/2,y:pt,width:step,height:h,fill:'transparent',cursor:'crosshair'}});
     hit.addEventListener('mousemove',e=>showTT(e,d.label,d.minashi,d.shin,d.diff));
     hit.addEventListener('mouseleave',hideTT);
     svg.appendChild(hit);
@@ -2052,6 +2068,11 @@ function initKPIs(){{
   }} else {{
     document.getElementById('kpi-share-sub').textContent=`みなし ${{L.minashi_pct}}%`;
   }}
+  // 開始時点のシェアと価格差のピークは時系列データから算出
+  const ymJa=lbl=>{{const [y,m]=_labelToYm(lbl).split('-');return `${{y}}年${{+m}}月`;}};
+  const first=SHARE_TS[0], peak=PRICE_TS.reduce((a,b)=>b.diff>a.diff?b:a);
+  document.getElementById('kpi-share-first').textContent=`${{ymJa(first.label)}}時点: ${{first.shin_pct}}%`;
+  document.getElementById('kpi-diff-peak').textContent=`ピーク: ${{sgn(peak.diff)}}円 (${{ymJa(peak.label)}})`;
   // OV
   document.getElementById('ov-m-pct').textContent=L.minashi_pct;
   document.getElementById('ov-s-pct').textContent=L.shin_pct;
@@ -2174,9 +2195,10 @@ function drawMultiLine(svgId,data,seriesDef,W,H){{
     // Latest dot
     svg.appendChild(svgEl('circle',{{cx:sx(n-1),cy:sy(data[n-1][s.key]||0),r:'3',fill:s.color}}));
   }});
-  // Hover
+  // Hover（判定幅はデータ点の間隔に合わせ、隣の月と重ならないようにする）
+  const step=w/(n-1);
   data.forEach((d,i)=>{{
-    const hit=svgEl('rect',{{x:sx(i)-5,y:pt,width:10,height:h,fill:'transparent',cursor:'crosshair'}});
+    const hit=svgEl('rect',{{x:sx(i)-step/2,y:pt,width:step,height:h,fill:'transparent',cursor:'crosshair'}});
     const lines=seriesDef.map(s=>`${{s.label}}: ${{(d[s.key]||0).toFixed(2)}}`).join(' / ');
     hit.addEventListener('mousemove',e=>{{
       const tt2=document.getElementById('tooltip');
@@ -2944,9 +2966,13 @@ def http_get(url: str, binary=False, timeout=30):
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         return resp.read() if binary else resp.read().decode('utf-8', errors='replace')
 
-def fetch_excel_links(debug=False) -> list[str]:
-    """results.html / results_log.html からExcelファイル名を収集"""
+def fetch_excel_links(debug=False) -> tuple[list[str], list[str]]:
+    """results.html / results_log.html からExcelファイル名を収集。
+
+    (ファイル名リスト, リンクを取得できなかった必須ページ名リスト) を返す
+    """
     fnames = set()
+    failed_pages: list[str] = []
     for page in LIST_PAGES:
         url = BASE_URL + page
         try:
@@ -2957,6 +2983,9 @@ def fetch_excel_links(debug=False) -> list[str]:
                 if parse_filename(fname):  # 解析できるものだけ
                     fnames.add(fname)
             print(f"  {page.split('/')[-1]}: {len(found)}件 発見")
+            # 200応答でもリンク0件ならブロックページ等とみなす
+            if not found and page in REQUIRED_PAGES:
+                failed_pages.append(page.split('/')[-1])
             if debug:
                 print(f"    [DEBUG] 取得文字数: {len(html)}")
                 print(f"    [DEBUG] 先頭200文字: {html[:200]!r}")
@@ -2966,9 +2995,11 @@ def fetch_excel_links(debug=False) -> list[str]:
                     print(f"    [DEBUG] 'excel'含む: {has_excel_word} / '.xlsx'含む: {has_xlsx_word}")
         except Exception as e:
             print(f"  ⚠ {page.split('/')[-1]} 取得失敗: {type(e).__name__}: {e}")
+            if page in REQUIRED_PAGES:
+                failed_pages.append(page.split('/')[-1])
     # sort_key で昇順ソート（日付古い順）
     result = sorted(fnames, key=lambda f: (parse_filename(f) or {}).get('sort_key', ('',)))
-    return result
+    return result, failed_pages
 
 def http_get_with_info(url: str, timeout=30):
     """binary取得 + レスポンスヘッダ情報を返す（診断用）"""
@@ -3054,8 +3085,8 @@ def get_storage_files_sorted() -> list[Path]:
         if info:
             files.append((info['sort_key'], p))
         else:
-            # 解析できないファイルは末尾へ
-            files.append(('zzzz', p))
+            # 「コピー」等の公表ファイル名でないものは新旧を判定できないため対象外
+            print(f"  ⚠ 公表ファイル名の形式ではないため対象外: {p.name}")
     return [p for _, p in sorted(files)]
 
 def get_processed_labels() -> set[str]:
@@ -3182,6 +3213,10 @@ def rebuild_all_from_storage() -> dict:
     return data
 
 def main():
+    # cp932 等の環境で絵文字を出力しても落ちないよう、表現できない文字は ? に置換
+    if hasattr(sys.stdout, 'reconfigure'):
+        sys.stdout.reconfigure(errors='replace')
+
     print("\n⚡ EGC ダッシュボード更新スクリプト")
 
     # ────────── --rebuild モード（data_storage から完全再構築）──────────
@@ -3222,7 +3257,7 @@ def main():
     if len(sys.argv) >= 2 and sys.argv[1] == '--list':
         print("  モード: 収集リンク一覧（ダウンロード・更新はしない）\n")
         print("1. EGCサイトからExcelリンクを収集中...")
-        filenames = fetch_excel_links()
+        filenames, _ = fetch_excel_links()
         print(f"  合計 {len(filenames)} 件\n")
         if filenames:
             print(f"  最古: {filenames[0]}   最新: {filenames[-1]}")
@@ -3255,7 +3290,7 @@ def main():
             print("  モード: 自動ダウンロード＋更新\n")
 
             print("1. EGCサイトからExcelリンクを収集中...")
-            filenames = fetch_excel_links()
+            filenames, failed_pages = fetch_excel_links()
             site_reachable = bool(filenames)
             if not site_reachable:
                 print("  ⚠ サイトからのリンク取得に失敗しました（WAF等でブロックされている可能性）。")
@@ -3264,6 +3299,9 @@ def main():
                       "この後のステップで反映されます。\n")
             else:
                 print(f"  合計 {len(filenames)} 件のExcelを確認\n")
+                if failed_pages:
+                    print(f"  ⚠ 必須ページからリンクを取得できませんでした: {', '.join(failed_pages)}")
+                    print("    → 新着・差し替えを見逃している可能性があるため、エラーとして記録します。\n")
 
             # 事前チェック: data_storage内に破損ファイル（WAFチャレンジページ等）がないか確認
             bad_files = []
@@ -3343,7 +3381,7 @@ def main():
 
             if not site_reachable:
                 status = 'SITE_UNREACHABLE'
-            elif dl_failed > 0 or errors > 0:
+            elif failed_pages or dl_failed > 0 or errors > 0:
                 status = 'PARTIAL_ERROR'
             elif updated > 0:
                 status = 'UPDATED'
